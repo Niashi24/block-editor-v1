@@ -1,32 +1,18 @@
 use std::{
-    collections::VecDeque,
-    env::current_dir,
-    fs::File,
-    io::{BufWriter, ErrorKind},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    collections::VecDeque, fs::File, io::{self, BufWriter, ErrorKind}, path::{Path, PathBuf}, sync::{Arc, Mutex},
 };
 
 use bevy::{
-    app::{Plugin, PostStartup, Update},
-    asset::AssetServer,
-    camera::Camera,
-    ecs::prelude::*,
-    image::Image,
-    input::{ButtonInput, keyboard::KeyCode},
-    math::{Isometry3d, Quat},
-    pbr::{MeshMaterial3d, StandardMaterial},
-    tasks::AsyncComputeTaskPool,
-    transform::components::Transform,
-    utils::default,
+    app::{Plugin, PostStartup, Update}, asset::{AssetServer, Assets, Handle, uuid_handle}, color::Color, ecs::prelude::*, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::ImageNode, utils::default,
 };
+use bevy_egui::egui::epaint::tessellator::path;
 use relative_path::{RelativePath, RelativePathBuf};
 use ron::{extensions::Extensions, ser::PrettyConfig};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Whatever, whatever};
 use tiny_bail::or_return;
 
-use crate::SelectionState as CameraSelectionState;
+use crate::{AtlasView, SelectionState as CameraSelectionState, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}};
 use crate::{
     TilemapCamera,
     tilemap::{self, Tilemap, TilemapData, TilemapImage},
@@ -49,6 +35,15 @@ impl Plugin for ScenePlugin {
             Err(err) => panic!("error reading save data: {err}"),
         };
 
+        let mut image_assets = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+
+        image_assets
+            .insert(&DEFAULT_TILEMAP_MATERIAL, StandardMaterial {
+                base_color: Color::srgb_u32(0x393533),
+                ..default()
+            })
+            .unwrap();
+
         app.insert_resource(EditorData {
             save_data,
             current_scene_path: None,
@@ -58,6 +53,9 @@ impl Plugin for ScenePlugin {
         .add_observer(make_new_scene);
     }
 }
+
+pub const DEFAULT_TILEMAP_MATERIAL: Handle<StandardMaterial> = uuid_handle!("37ba1620-59c7-424e-8df3-5d8849dbd472");
+
 
 #[derive(Debug, Clone, Copy, Event)]
 pub struct NewScene;
@@ -83,6 +81,16 @@ fn make_new_scene(
 }
 
 impl ScenePlugin {
+    pub const LOAD_FILE_SETTINGS: FileDialogSettings = FileDialogSettings {
+        name: "Scene (.ron)",
+        extensions: &["ron"],
+    };
+
+    pub const SAVE_FILE_SETTINGS: FileDialogSettings = FileDialogSettings {
+        name: "Scene (.ron)",
+        extensions: &["ron"],
+    };
+
     fn load_latest_scene(
         commands: Commands,
         mut editor_data: ResMut<EditorData>,
@@ -90,6 +98,7 @@ impl ScenePlugin {
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
         history: ResMut<History>,
+        view_image: Single<&mut ImageNode, With<AtlasView>>,
     ) {
         let path = or_return!(editor_data.save_data.recent_scenes.front()).clone();
         editor_data.current_scene_path = Some(path);
@@ -101,72 +110,51 @@ impl ScenePlugin {
             camera_entity,
             asset_server,
             history,
+            view_image,
         )
     }
 
-    fn load_keybind(
+    pub fn on_new_load_file(
+        e: On<FileLoaded>,
         commands: Commands,
         mut editor_data: ResMut<EditorData>,
         mut tilemap_entity: Single<(Entity, &mut Tilemap)>,
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
-        input: Res<ButtonInput<KeyCode>>,
         history: ResMut<History>,
-        mut selection: Local<Option<Arc<Mutex<SelectionState>>>>,
+        view_image: Single<&mut ImageNode, With<AtlasView>>,
     ) {
-        if let Some(path) = selection.as_mut() {
-            let mut reset = false;
+        editor_data.set_scene_path(e.1.clone(), &mut tilemap_entity.1.data);
+        Self::load(
+            commands,
+            editor_data,
+            tilemap_entity,
+            camera_entity,
+            asset_server,
+            history,
+            view_image,
+        );
+    }
 
-            if let SelectionState::Ready(path) = &mut *or_return!(path.lock()) {
-                if let Some(path) = path.take() {
-                    editor_data.set_scene_path(path, &mut tilemap_entity.1.data);
-                    Self::load(
-                        commands,
-                        editor_data,
-                        tilemap_entity,
-                        camera_entity,
-                        asset_server,
-                        history,
-                    );
-                }
-
-                reset = true;
-            }
-
-            if reset {
-                *selection = None;
-            }
-        } else {
-            if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyO) {
-                let select = Arc::new(Mutex::new(SelectionState::Waiting));
-                *selection = Some(select.clone());
-                AsyncComputeTaskPool::get()
-                    .spawn(async move {
-                        let file = rfd::AsyncFileDialog::new()
-                            .add_filter("Scene (.ron)", &["ron"])
-                            .set_directory("assets")
-                            .pick_file()
-                            .await;
-
-                        *select.lock().unwrap() =
-                            SelectionState::Ready(file.map(|handle| handle.path().to_path_buf()));
-                    })
-                    .detach();
-                // if editor_data.current_scene_path.is_some() && !input.pressed(KeyCode::ShiftLeft) {
-                //     Self::load(commands, editor_data, tilemap_entity, camera_entity, asset_server, history);
-                // } else {
-                // }
-            }
+    fn load_keybind(
+        mut commands: Commands,
+        mut tilemap_entity: Single<(Entity, &mut Tilemap)>,
+        input: Res<ButtonInput<KeyCode>>,
+    ) {
+        if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyO) {
+            commands.entity(tilemap_entity.0)
+                .trigger(LoadFile::new(Self::LOAD_FILE_SETTINGS));
         }
     }
 
-    fn load(
+    pub fn load(
         mut commands: Commands,
         mut editor_data: ResMut<EditorData>,
         tilemap_entity: Single<(Entity, &mut Tilemap)>,
         mut camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
         mut history: ResMut<History>,
+        mut view_image: Single<&mut ImageNode, With<AtlasView>>,
     ) {
         let path = or_return!(editor_data.current_scene_path.as_ref());
 
@@ -188,24 +176,15 @@ impl ScenePlugin {
 
         *tilemap = Tilemap::default();
 
-        let img = match &tilemap_data.image {
-            Some(img) => {
-                let img_path = img.path.to_path(path.parent().unwrap());
-                dbg!(&img_path);
-                // dbg!(&img_path);
-                // let asset_path = get_relative_path(&current_dir().unwrap().into_boxed_path(), &img_path).to_string();
-                asset_server.load::<Image>(img_path)
-            }
-            None => asset_server.load("PrototypeTextures/texture_08.png"),
-        };
-
-        let mat = asset_server.add(StandardMaterial::from(img));
-
-        let mut tilemap_commands = commands.entity(tilemap_entity);
-
-        tilemap_commands.insert(MeshMaterial3d(mat));
-
-        tilemap.data.image = tilemap_data.image;
+        Self::set_tilemap_image(
+            tilemap_data.image,
+            &mut tilemap,
+            tilemap_entity,
+            &mut view_image,
+            &asset_server,
+            &mut commands,
+            path.as_path()
+        );
 
         for (tile, tile_data) in tilemap_data.tiles.into_iter() {
             match tile_data.tile_type {
@@ -220,69 +199,87 @@ impl ScenePlugin {
         editor_data.current_scene_path = Some(path.to_path_buf());
     }
 
-    fn save_keybind(
+    pub fn set_tilemap_image(
+        image: Option<TilemapImage>,
+        tilemap: &mut Tilemap,
+        tilemap_entity: Entity,
+        view_image: &mut ImageNode,
+        asset_server: &AssetServer,
+        commands: &mut Commands,
+        current_scene_path: &Path,
+    ) {
+        // let Some(image) = image else {
+        //     tilemap.data.image = None;
+        //     view_image.image = TRANSPARENT_IMAGE_HANDLE;
+        //     commands.entity(tilemap_entity)
+        //         .insert(MeshMaterial3d(DEFAULT_TILEMAP_MATERIAL));
+        //     return;
+        // };
+
+        let (image_handle, mat) = match image.as_ref() {
+            None => {
+                (TRANSPARENT_IMAGE_HANDLE, DEFAULT_TILEMAP_MATERIAL)
+            }
+            Some(image) => {
+                let img_path = image.path.to_path(current_scene_path.parent().unwrap());
+                let img = asset_server.load(img_path);
+
+                let mat = asset_server.add(StandardMaterial::from(img.clone()));
+                (img, mat)
+            }
+        };
+
+        commands.entity(tilemap_entity)
+            .insert(MeshMaterial3d(mat));
+        view_image.image = image_handle;
+        tilemap.data.image = image;
+
+
+    }
+
+    pub fn on_new_save_file(
+        e: On<FileSaved>,
         mut editor_data: ResMut<EditorData>,
-        mut tilemap_entity: Single<&mut Tilemap>,
+        mut tilemap: Single<&mut Tilemap>,
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
+        history: ResMut<History>,
+    ) {
+        let FileSaved(_, path) = &*e;
+
+        editor_data.set_scene_path(path.clone(), &mut tilemap.data);
+
+        Self::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
+    }
+
+    fn save_keybind(
+        editor_data: ResMut<EditorData>,
+        tilemap_entity: Single<(Entity, &Tilemap)>,
+        camera_entity: Single<&Transform, With<TilemapCamera>>,
         input: Res<ButtonInput<KeyCode>>,
         history: ResMut<History>,
-        mut selection: Local<Option<Arc<Mutex<SelectionState>>>>,
+        mut commands: Commands,
     ) {
-        if let Some(path) = selection.as_ref() {
-            // borrow checking shenanigans...
-            let mut reset = false;
+        let (tilemap_entity, tilemap) = tilemap_entity.into_inner();
 
-            if let SelectionState::Ready(path) = &mut *or_return!(path.lock()) {
-                if let Some(path) = path.take() {
-                    editor_data.set_scene_path(path, &mut tilemap_entity.data);
-                    // editor_data.current_scene_path = Some(path.clone());
-                    // editor_data.save_data.recent_scenes.push_front(path);
-                    // editor_data.save_data.save();
-
-                    Self::save(&*editor_data, &*tilemap_entity, &*camera_entity, &*history);
-                }
-
-                reset = true;
-            }
-
-            if reset {
-                *selection = None;
-            }
-        } else {
-            if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyS) {
-                if editor_data.current_scene_path.is_some() && !input.pressed(KeyCode::ShiftLeft) {
-                    Self::save(&*editor_data, &*tilemap_entity, &*camera_entity, &*history);
-                } else {
-                    let select = Arc::new(Mutex::new(SelectionState::Waiting));
-                    *selection = Some(select.clone());
-                    AsyncComputeTaskPool::get()
-                        .spawn(async move {
-                            let file = rfd::AsyncFileDialog::new()
-                                .add_filter("Scene (.ron)", &["ron"])
-                                .set_directory("assets")
-                                .save_file()
-                                .await;
-
-                            *select.lock().unwrap() = SelectionState::Ready(
-                                file.map(|handle| handle.path().to_path_buf()),
-                            );
-                        })
-                        .detach();
-                }
+        if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyS) {
+            if editor_data.current_scene_path.is_some() && !input.pressed(KeyCode::ShiftLeft) {
+                Self::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
+            } else {
+                commands.entity(tilemap_entity)
+                    .trigger(SaveFile::new(Self::SAVE_FILE_SETTINGS));
             }
         }
 
-        if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyS) {}
     }
 
-    fn save(
+    pub fn save(
         editor_data: &EditorData,
-        tilemap_entity: &Tilemap,
+        tilemap: &Tilemap,
         camera_transform: &Transform,
         history: &History,
     ) {
         let path = or_return!(editor_data.current_scene_path.as_ref());
-        let tilemap_data = tilemap_entity.data.clone();
+        let tilemap_data = tilemap.data.clone();
         let camera = camera_transform.to_isometry();
         let scene = Scene {
             tilemap_data,
@@ -315,7 +312,7 @@ impl EditorData {
         {
             let img_path = img.path.to_logical_path(old_path.parent().unwrap());
             let new_path = img_path.relative_to(path.parent().unwrap());
-            img.path = new_path;
+            img.path = new_path.unwrap();
         }
 
         self.save_data.recent_scenes.retain(|x| x != &path);
@@ -448,20 +445,24 @@ impl Scene {
 }
 
 pub trait PathExt {
-    fn relative_to(&self, root: impl AsRef<Path>) -> RelativePathBuf;
+    type Error;
+
+    fn relative_to(&self, root: impl AsRef<Path>) -> Result<RelativePathBuf, Self::Error>;
 }
 
 impl<T: AsRef<Path>> PathExt for T {
-    /// Constructs a [RelativePathBuf] of this path relative to the given root path. Think of it as the inverse of [RelativePath::to_path]. It is required that the paths are **canonizable** ([Path::canonicalize] returns `Ok(_)`).
-    fn relative_to(&self, root: impl AsRef<Path>) -> RelativePathBuf {
-        fn get_relative_path(mut root: &Path, file: &Path) -> RelativePathBuf {
-            let mut root = root.canonicalize().unwrap();
+    type Error = std::io::Error;
+
+    /// Constructs a [RelativePathBuf] of this path relative to the given root path. Think of it as the inverse of [RelativePath::to_path]. It is required that the paths are **canonicalizable** ([Path::canonicalize] returns `Ok(_)`).
+    fn relative_to(&self, root: impl AsRef<Path>) -> io::Result<RelativePathBuf> {
+        fn get_relative_path(mut root: &Path, file: &Path) -> io::Result<RelativePathBuf> {
+            let mut root = root.canonicalize()?;
 
             if !root.is_dir() {
                 root.pop();
             }
 
-            let file = file.canonicalize().unwrap();
+            let file = file.canonicalize()?;
 
             // dbg!(&root, &file);
 
@@ -474,7 +475,7 @@ impl<T: AsRef<Path>> PathExt for T {
                 let a = root_comps.next();
                 let Some(a) = a else {
                     // root parent of file"
-                    return RelativePath::new(&file_comps.as_path().to_string_lossy()).to_owned();
+                    return Ok(RelativePath::new(&file_comps.as_path().to_string_lossy()).to_owned());
                 };
                 let b = file_comps.next();
                 let Some(b) = b else {
@@ -484,7 +485,7 @@ impl<T: AsRef<Path>> PathExt for T {
                     for _ in root_comps {
                         out.push("..");
                     }
-                    return out;
+                    return Ok(out);
                 };
 
                 if a != b {
@@ -507,7 +508,7 @@ impl<T: AsRef<Path>> PathExt for T {
 
             out.push(RelativePath::new(&file_comps.as_path().to_string_lossy()));
 
-            out
+            Ok(out)
         }
 
         let file = self.as_ref();
@@ -520,30 +521,32 @@ impl<T: AsRef<Path>> PathExt for T {
 
 #[cfg(test)]
 mod test {
-    use relative_path::RelativePath;
+    use std::assert_matches;
+
+use relative_path::RelativePath;
 
     use crate::scene::PathExt;
 
     #[test]
     fn test_get_relative_path() {
-        assert_eq!(
+        assert_matches!(
             "Cargo.lock".relative_to("."),
-            RelativePath::new("Cargo.lock")
+            Ok(p) if &p == RelativePath::new("Cargo.lock")
         );
 
-        assert_eq!(
+        assert_matches!(
             "Cargo.lock".relative_to("Cargo.toml"),
-            RelativePath::new("Cargo.lock")
+            Ok(p) if &p == RelativePath::new("Cargo.lock")
         );
 
-        assert_eq!(
+        assert_matches!(
             ".".relative_to("src/main.rs"),
-            RelativePath::new("..")
+            Ok(p) if &p == RelativePath::new("..")
         );
 
-        assert_eq!(
+        assert_matches!(
             "Cargo.lock".relative_to("src/main.rs"),
-            RelativePath::new("../Cargo.lock")
+            Ok(p) if &p == RelativePath::new("../Cargo.lock")
         );
     }
 }

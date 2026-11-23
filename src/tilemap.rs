@@ -284,7 +284,7 @@ impl TilemapData {
                 let img_path = img.path.to_logical_path(scene_dir);
                 // dbg!(&img_path);
                 let export_to_img = img_path.relative_to(path);
-                export_to_img.to_string()
+                export_to_img.unwrap().to_string()
             });
         // let image_path = format!("../assets/{}", image_path);
 

@@ -6,11 +6,12 @@
 
 mod scene;
 mod tilemap;
+mod file;
 
 use std::{env::current_dir, path::Path, sync::Arc};
 
 use bevy::{
-    camera::{RenderTarget, Viewport, visibility::RenderLayers}, color::palettes, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, feathers::{FeathersPlugins, controls::FeathersButton, dark_theme::create_dark_theme, display::caption, theme::UiTheme}, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
+    camera::{RenderTarget, Viewport, visibility::RenderLayers}, color::palettes::{self, tailwind::{GRAY_500, GRAY_700}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, feathers::{FeathersPlugins, controls::{FeathersButton, FeathersSlider}, dark_theme::create_dark_theme, display::caption, theme::UiTheme}, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
         HitData, HitDataExtra, PointerHits,
         ray::{RayId, RayMap},
     }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, ui::{debug::print_ui_layout_tree, ui_surface::UiSurface}, ui_widgets::{Activate, Button, ButtonPlugin}, window::{CursorIcon, CursorOptions},
@@ -22,11 +23,11 @@ use bevy_inspector_egui::{quick::WorldInspectorPlugin};
 use bevy_egui::EguiPlugin;
 
 use crate::{
-    TileFace::InfinitePlane, scene::{EditorData, History, NewScene, Redo, ScenePlugin, Undo}, tilemap::{FaceData, TileData, TileType, Tilemap, tilemap_coord_to_center},
+    TileFace::InfinitePlane, file::{FileDialogPlugin, LoadFile, SaveFile}, scene::{EditorData, History, NewScene, Redo, ScenePlugin, Undo}, tilemap::{FaceData, TileData, TileType, Tilemap, tilemap_coord_to_center},
 };
 
 const VIEWPORT_RENDER_LAYER: RenderLayers = RenderLayers::layer(0);
-const TILESET_RENDER_LAYER: RenderLayers = RenderLayers::layer(1);
+const TILE_VIEW_RENDER_LAYER: RenderLayers = RenderLayers::layer(1);
 
 fn main() {
     App::new()
@@ -34,15 +35,15 @@ fn main() {
             DefaultPlugins
                 .set(ImagePlugin::default_nearest())
                 .set(AssetPlugin {
-                    file_path: current_dir().unwrap().to_string_lossy().to_string(),
                     unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow,
                     ..default()
                 }),
             InfiniteGridPlugin,
             ScenePlugin,
-            EguiPlugin::default(),
-            WorldInspectorPlugin::new(),
+            // EguiPlugin::default(),
+            // WorldInspectorPlugin::new(),
             FeathersPlugins,
+            FileDialogPlugin,
             // FpsOverlayPlugin {
             //     ..Default::default()
             // },
@@ -707,7 +708,9 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             VIEWPORT_RENDER_LAYER,
         ))
         .observe(observe_draw_hit_gizmos)
-        .observe(on_press_add_remove);
+        .observe(on_press_add_remove)
+        .observe(ScenePlugin::on_new_load_file)
+        .observe(ScenePlugin::on_new_save_file);
 
     let render_image_3d = Image::new_target_texture(0, 0, TextureFormat::Rgba8UnormSrgb, None);
     let render_image_3d_handle = images.add(render_image_3d);
@@ -850,7 +853,11 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
         pub hovered_outline: Entity,
     }
 
-    commands.queue_spawn_scene(bsn! {
+    let tile_view_render_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
+    let tile_preview_handle = images.add(tile_view_render_image);
+
+
+    commands.spawn_scene(bsn! {
         #Root
         Node {
             position_type: PositionType::Absolute,
@@ -884,8 +891,28 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
                 @FeathersButton {
                     @caption: bsn! { @caption("Open") }
                 }
-                on(|_: On<Activate>| {
-                    println!("Open");
+                on(|_: On<Activate>, tilemap_entity: Single<Entity, With<Tilemap>>, mut commands: Commands| {
+                    commands.entity(*tilemap_entity).trigger(LoadFile::new(ScenePlugin::LOAD_FILE_SETTINGS));
+                })
+                --
+                @FeathersButton {
+                    @caption: bsn! { @caption("Save") }
+                }
+                on(|
+                    _: On<Activate>,
+                    tilemap: Single<(Entity, &Tilemap)>,
+                    mut commands: Commands,
+                    editor_data: Res<EditorData>,
+                    history: ResMut<History>,
+                    camera_entity: Single<&Transform, With<TilemapCamera>>,
+                | {
+                    let (tilemap_entity, tilemap) = tilemap.into_inner();
+
+                    if editor_data.scene_path().is_some() {
+                        ScenePlugin::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
+                    } else {
+                        commands.entity(tilemap_entity).trigger(SaveFile::new(ScenePlugin::SAVE_FILE_SETTINGS));
+                    }
                 })
                 // --
                 // @nav_button("icons/save.png")
@@ -906,6 +933,11 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
                     height: Val::Percent(100.0),
                     flex_grow: 1.0,
                 }
+                Children [
+                    @tile_picker()
+                    --
+                    @toolbar(tile_preview_handle)
+                ]
                 --
                 // tile_node
                 // Node {
@@ -987,7 +1019,138 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
 pub fn tile_picker() -> impl Scene {
 
     bsn! {
-        Node
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(16),
+            right: px(16),
+            width: px(200),
+            border: UiRect::all(px(4)),
+            border_radius: BorderRadius::all(px(4)),
+            flex_direction: FlexDirection::Column,
+        }
+        BorderColor::all(GRAY_500)
+        BackgroundColor(GRAY_700)
+        Children [
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                width: percent(100.0),
+                height: px(32),
+            }
+            Children [
+
+                @FeathersButton {
+                    @caption: bsn! { @caption("Open") }
+                }
+                on(|_: On<Activate>| {
+                    println!("Open");
+                })
+            ]
+            --
+            Node {
+                width: percent(100.0),
+                padding: UiRect::all(px(4))
+                // flex_grow: 1.0,
+            }
+            ImageNode {
+                image: TRANSPARENT_IMAGE_HANDLE
+            }
+            AtlasView
+        ]
+    }
+}
+
+#[derive(Component, Default, Clone)]
+pub struct AtlasView;
+
+fn toolbar(preview_image: Handle<Image>) -> impl Scene {
+    let ratio = Some(1.0);
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(16),
+            left: px(16),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Start,
+            row_gap: px(4),
+        }
+        Children [
+            // Tile Preview
+            Node {
+                width: px(200),
+                // height: px(400),
+                border: UiRect::all(px(4)),
+                border_radius: BorderRadius::all(px(4)),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+            }
+            BorderColor::all(GRAY_500)
+            BackgroundColor(GRAY_700)
+            Children [
+                // Shape Selection
+                Node {
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    width: percent(100.0),
+                }
+                Children [
+                    @FeathersButton {
+                        @caption: bsn! {
+                            Node {
+                                // width: percent(100.0),
+                                height: percent(100.0),
+                            }
+                            ImageNode { image: "icons/square.png" }
+
+                        }
+                    }
+                ]
+                --
+                Node {
+                    width: percent(100.0),
+                    aspect_ratio: ratio,
+                }
+                ImageNode {
+                    image: preview_image
+                }
+                --
+                @FeathersSlider
+                Node {
+                    flex_grow: 0.0,
+                    width: percent(100.0),
+                }
+            ]
+            --
+            @FeathersButton {
+                @caption: bsn! {
+                    Node {
+                        height: percent(100.0),
+                    }
+                    ImageNode {
+                        image: "icons/cube.png"
+                    }
+                }
+            }
+            Node {
+                padding: UiRect::all(px(4.0)),
+                aspect_ratio: ratio,
+            }
+            --
+            @FeathersButton {
+                @caption: bsn! {
+                    Node {
+                        height: percent(100.0),
+                    }
+                    ImageNode {
+                        image: "icons/brush.png"
+                    }
+                }
+            }
+            Node {
+                padding: UiRect::all(px(4.0)),
+                aspect_ratio: ratio,
+            }
+        ]
     }
 }
 

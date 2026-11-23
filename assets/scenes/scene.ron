@@ -1,7 +1,7 @@
 (
     camera: (
         rotation: (-0.38268346, 0.0, 0.0, 0.9238795),
-        translation: (-2.7541165, 21.970545, 25.119865),
+        translation: (-1.3921288, 21.970545, 25.381838),
     ),
     history: (
         history: [
@@ -75,7 +75,31 @@
                 ),
             },
         ],
-        redo: [],
+        redo: [
+            {
+                "AddingDiff": (
+                    tile: (
+                        tile_type: Cube((Some((
+                            tile_idx: 0,
+                        )), Some((
+                            tile_idx: 0,
+                        )), Some((
+                            tile_idx: 0,
+                        )), Some((
+                            tile_idx: 0,
+                        )), Some((
+                            tile_idx: 0,
+                        )), Some((
+                            tile_idx: 0,
+                        )))),
+                    ),
+                    added: [
+                        (-4, 0, -4),
+                    ],
+                    inserted: {},
+                ),
+            },
+        ],
     ),
     tilemap_data: (
         tiles: {
@@ -1147,21 +1171,6 @@
                     tile_idx: 0,
                 )))),
             ),
-            (6, 1, 6): (
-                tile_type: Cube((Some((
-                    tile_idx: 0,
-                )), Some((
-                    tile_idx: 0,
-                )), Some((
-                    tile_idx: 0,
-                )), Some((
-                    tile_idx: 0,
-                )), Some((
-                    tile_idx: 0,
-                )), Some((
-                    tile_idx: 0,
-                )))),
-            ),
             (-11, 7, 6): (
                 tile_type: Cube((Some((
                     tile_idx: 0,
@@ -1178,6 +1187,21 @@
                 )))),
             ),
             (2, 0, 5): (
+                tile_type: Cube((Some((
+                    tile_idx: 0,
+                )), Some((
+                    tile_idx: 0,
+                )), Some((
+                    tile_idx: 0,
+                )), Some((
+                    tile_idx: 0,
+                )), Some((
+                    tile_idx: 0,
+                )), Some((
+                    tile_idx: 0,
+                )))),
+            ),
+            (6, 1, 6): (
                 tile_type: Cube((Some((
                     tile_idx: 0,
                 )), Some((
