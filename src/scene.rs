@@ -3,7 +3,7 @@ use std::{
 };
 
 use bevy::{
-    app::{Plugin, PostStartup, Update}, asset::{AssetServer, Assets, Handle, uuid_handle}, color::Color, ecs::prelude::*, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::ImageNode, utils::default,
+    app::{Plugin, PostStartup, Update}, asset::{AssetServer, Assets, Handle, uuid_handle}, color::Color, ecs::prelude::*, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
 };
 use bevy_egui::egui::epaint::tessellator::path;
 use relative_path::{RelativePath, RelativePathBuf};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Whatever, whatever};
 use tiny_bail::or_return;
 
-use crate::{AtlasView, SelectionState as CameraSelectionState, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}};
+use crate::{AtlasView, CurrentFileLabel, ToolState, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}};
 use crate::{
     TilemapCamera,
     tilemap::{self, Tilemap, TilemapData, TilemapImage},
@@ -92,20 +92,24 @@ impl ScenePlugin {
     };
 
     fn load_latest_scene(
-        commands: Commands,
+        mut commands: Commands,
         mut editor_data: ResMut<EditorData>,
         tilemap_entity: Single<(Entity, &mut Tilemap)>,
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
         history: ResMut<History>,
         view_image: Single<&mut ImageNode, With<AtlasView>>,
+        mut text: Single<&mut Text, With<CurrentFileLabel>>,
     ) {
         let path = or_return!(editor_data.save_data.recent_scenes.front()).clone();
-        editor_data.current_scene_path = Some(path);
 
+        let (tilemap_entity, mut tilemap) = tilemap_entity.into_inner();
+
+        editor_data.set_scene_path(path, &mut tilemap.data, &mut text);
         Self::load(
-            commands,
-            editor_data,
+            &mut commands,
+            &mut editor_data,
+            &mut tilemap,
             tilemap_entity,
             camera_entity,
             asset_server,
@@ -116,18 +120,22 @@ impl ScenePlugin {
 
     pub fn on_new_load_file(
         e: On<FileLoaded>,
-        commands: Commands,
+        mut commands: Commands,
         mut editor_data: ResMut<EditorData>,
-        mut tilemap_entity: Single<(Entity, &mut Tilemap)>,
+        tilemap_entity: Single<(Entity, &mut Tilemap)>,
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
         history: ResMut<History>,
         view_image: Single<&mut ImageNode, With<AtlasView>>,
+        mut text: Single<&mut Text, With<CurrentFileLabel>>,
     ) {
-        editor_data.set_scene_path(e.1.clone(), &mut tilemap_entity.1.data);
+        let (tilemap_entity, mut tilemap) = tilemap_entity.into_inner();
+
+        editor_data.set_scene_path(e.1.clone(), &mut tilemap.data, &mut text);
         Self::load(
-            commands,
-            editor_data,
+            &mut commands,
+            &mut editor_data,
+            &mut tilemap,
             tilemap_entity,
             camera_entity,
             asset_server,
@@ -148,9 +156,10 @@ impl ScenePlugin {
     }
 
     pub fn load(
-        mut commands: Commands,
-        mut editor_data: ResMut<EditorData>,
-        tilemap_entity: Single<(Entity, &mut Tilemap)>,
+        commands: &mut Commands,
+        mut editor_data: &mut EditorData,
+        mut tilemap: &mut Tilemap,
+        tilemap_entity: Entity,
         mut camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
         mut history: ResMut<History>,
@@ -172,8 +181,6 @@ impl ScenePlugin {
         //     tile_height: 11,
         // });
 
-        let (tilemap_entity, mut tilemap) = tilemap_entity.into_inner();
-
         *tilemap = Tilemap::default();
 
         Self::set_tilemap_image(
@@ -182,21 +189,16 @@ impl ScenePlugin {
             tilemap_entity,
             &mut view_image,
             &asset_server,
-            &mut commands,
+            commands,
             path.as_path()
         );
 
         for (tile, tile_data) in tilemap_data.tiles.into_iter() {
-            match tile_data.tile_type {
-                tilemap::TileType::Cube(_) => {
-                    let _ = tilemap.insert(tile, tile_data);
-                }
-            }
+            tilemap.insert(tile, tile_data);
         }
 
         *history = saved_history;
         **camera_entity = Transform::from_isometry(camera);
-        editor_data.current_scene_path = Some(path.to_path_buf());
     }
 
     pub fn set_tilemap_image(
@@ -243,10 +245,11 @@ impl ScenePlugin {
         mut tilemap: Single<&mut Tilemap>,
         camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         history: ResMut<History>,
+        mut text: Single<&mut Text, With<CurrentFileLabel>>,
     ) {
         let FileSaved(_, path) = &*e;
 
-        editor_data.set_scene_path(path.clone(), &mut tilemap.data);
+        editor_data.set_scene_path(path.clone(), &mut tilemap.data, &mut text);
 
         Self::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
     }
@@ -306,7 +309,7 @@ pub struct EditorData {
 }
 
 impl EditorData {
-    pub fn set_scene_path(&mut self, path: PathBuf, tilemap: &mut TilemapData) {
+    pub fn set_scene_path(&mut self, path: PathBuf, tilemap: &mut TilemapData, text: &mut Text) {
         if let Some(old_path) = self.current_scene_path.replace(path.clone())
             && let Some(img) = tilemap.image.as_mut()
         {
@@ -314,6 +317,8 @@ impl EditorData {
             let new_path = img_path.relative_to(path.parent().unwrap());
             img.path = new_path.unwrap();
         }
+
+        text.0 = path.file_prefix().unwrap().to_string_lossy().to_string();
 
         self.save_data.recent_scenes.retain(|x| x != &path);
         self.save_data.recent_scenes.push_front(path);

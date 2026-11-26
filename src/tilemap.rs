@@ -25,7 +25,7 @@ use relative_path::RelativePathBuf;
 use serde::{Deserialize, Serialize};
 use wgpu_types::PrimitiveTopology;
 
-use crate::{CubeTileFace, TileFace, scene::PathExt};
+use crate::{TileFace, scene::PathExt};
 
 pub fn tilemap_coord_to_center(coord: IVec3) -> Vec3 {
     coord.as_vec3() + Vec3::splat(0.5)
@@ -112,12 +112,12 @@ impl TilemapCollision {
         let face = if shape.is::<Cuboid>() {
             TileFace::Cube(match hit.feature {
                 FeatureId::Face(i) => match i {
-                    3 => CubeTileFace::Right,
-                    0 => CubeTileFace::Left,
-                    4 => CubeTileFace::Top,
-                    1 => CubeTileFace::Bottom,
-                    5 => CubeTileFace::Front,
-                    2 => CubeTileFace::Back,
+                    3 => Dir::X,
+                    0 => Dir::NegX,
+                    4 => Dir::Y,
+                    1 => Dir::NegY,
+                    5 => Dir::Z,
+                    2 => Dir::NegZ,
                     _ => {
                         panic!("Unknown face id: {i}");
                     }
@@ -204,6 +204,12 @@ impl Tilemap {
         self.collision.remove_at(pos);
 
         self.data.remove_at(pos)
+    }
+
+    pub fn set_tile(&mut self, pos: IVec3, tile: u8, tile_idx: u32) -> Option<u32> {
+        self.dirty = true;
+
+        self.data.set_tile(pos, tile, tile_idx)
     }
 
     // fn regenerate_mesh(mut world: EntityWorldMut) {
@@ -583,11 +589,8 @@ impl TilemapData {
                                 half_size: Vec2::splat(0.5),
                             };
 
-                            let face = face_data[i];
-                            let uv = face
-                                .and_then(|face| {
-                                    self.image.as_ref().map(|img| img.uv(face.tile_idx))
-                                })
+                            let uv = self.image.as_ref()
+                                .map(|img| img.uv(face_data[i]))
                                 .unwrap_or([[0.0; 2], [1.0; 2]]);
                             // let uv = [[0.0; 2], [1.0; 2]];
 
@@ -604,6 +607,17 @@ impl TilemapData {
         }
 
         mesh
+    }
+
+    /// Sets the tile index for the given face at the given tile position.
+    /// Returns `None` if there is not a tile at the given position or a face at the given face.
+    fn set_tile(&mut self, pos: IVec3, face: u8, tile_idx: u32) -> Option<u32> {
+        match &mut self.tiles.get_mut(&pos)?.tile_type {
+            TileType::Cube(f) => {
+                let t = f.get_mut(face as usize)?;
+                Some(core::mem::replace(t, tile_idx))
+            },
+        }
     }
 }
 
@@ -681,7 +695,7 @@ fn pad_to_4(buffer: &mut Vec<u8>) {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Debug, Eq, PartialEq, Copy, Clone)]
 pub enum Dir {
     Z,
     NegZ,
@@ -743,16 +757,11 @@ impl TileData {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum TileType {
-    Cube([Option<FaceData>; 6]),
+    Cube([u32; 6]),
 }
 
 impl TileType {
     pub fn default_cube() -> Self {
-        Self::Cube([Some(FaceData { tile_idx: 0 }); 6])
+        Self::Cube([0; 6])
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct FaceData {
-    pub tile_idx: u32,
 }

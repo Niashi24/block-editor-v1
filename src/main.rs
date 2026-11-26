@@ -8,22 +8,22 @@ mod scene;
 mod tilemap;
 mod file;
 
-use std::{env::current_dir, path::Path, sync::Arc};
+use std::{assert_matches, env::current_dir, path::Path, sync::Arc};
 
 use bevy::{
-    camera::{RenderTarget, Viewport, visibility::RenderLayers}, color::palettes::{self, tailwind::{GRAY_500, GRAY_700}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, feathers::{FeathersPlugins, controls::{FeathersButton, FeathersSlider}, dark_theme::create_dark_theme, display::caption, theme::UiTheme}, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
+    camera::{RenderTarget, Viewport, visibility::RenderLayers}, color::palettes::{self, tailwind::{GRAY_500, GRAY_700}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, feathers::{FeathersPlugins, controls::{ButtonVariant, FeathersButton, FeathersSlider}, dark_theme::create_dark_theme, display::caption, theme::UiTheme}, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
         HitData, HitDataExtra, PointerHits,
         ray::{RayId, RayMap},
     }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, ui::{debug::print_ui_layout_tree, ui_surface::UiSurface}, ui_widgets::{Activate, Button, ButtonPlugin}, window::{CursorIcon, CursorOptions},
 };
 use serde::{Deserialize, Serialize};
-use tiny_bail::{or_continue, or_continue_quiet};
+use tiny_bail::{or_continue, or_continue_quiet, or_return};
 use wgpu_types::TextureFormat;
 use bevy_inspector_egui::{quick::WorldInspectorPlugin};
 use bevy_egui::EguiPlugin;
 
 use crate::{
-    TileFace::InfinitePlane, file::{FileDialogPlugin, LoadFile, SaveFile}, scene::{EditorData, History, NewScene, Redo, ScenePlugin, Undo}, tilemap::{FaceData, TileData, TileType, Tilemap, tilemap_coord_to_center},
+    TileFace::InfinitePlane, file::{FileDialogPlugin, LoadFile, SaveFile}, scene::{EditorData, History, NewScene, Redo, ScenePlugin, Undo}, tilemap::{Dir, TileData, TileType, Tilemap, tilemap_coord_to_center},
 };
 
 const VIEWPORT_RENDER_LAYER: RenderLayers = RenderLayers::layer(0);
@@ -53,6 +53,7 @@ fn main() {
         .add_systems(
             Update,
             (
+                ToolButtons::keyboard_tool,
                 mouse_move_system,
                 // place_system,
                 update_grid,
@@ -65,6 +66,7 @@ fn main() {
         .insert_resource(UiTheme(create_dark_theme()))
         .init_resource::<MeshData>()
         .init_resource::<History>()
+        .init_resource::<TileSelections>()
         .insert_gizmo_config(SelectionGizmosGroup, GizmoConfig {
             render_layers: VIEWPORT_RENDER_LAYER,
             ..default()
@@ -72,7 +74,7 @@ fn main() {
         .run();
 }
 
-// We can create our own gizmo config group!
+
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct SelectionGizmosGroup;
 
@@ -147,7 +149,7 @@ fn draw_selection_gizmos(mut gizmos: Gizmos<SelectionGizmosGroup>, selection_giz
 
 #[derive(Debug, Clone, Copy)]
 pub enum TileFace {
-    Cube(CubeTileFace),
+    Cube(Dir),
     // TODO: Replace with better plane normal
     InfinitePlane(IVec3),
     // Slope
@@ -157,7 +159,7 @@ pub enum TileFace {
 impl TileFace {
     pub fn new_tile_offset(&self) -> IVec3 {
         match self {
-            Self::Cube(cube) => cube.new_tile_offset(),
+            Self::Cube(cube) => cube.as_ivec3(),
             Self::InfinitePlane(normal) => *normal,
         }
     }
@@ -165,7 +167,7 @@ impl TileFace {
     fn active_plane(&self, tile: IVec3) -> ActivePlane {
         match *self {
             TileFace::Cube(cube_tile_face) => {
-                let normal = cube_tile_face.new_tile_offset();
+                let normal = cube_tile_face.as_ivec3();
                 let depth = tile.dot(normal) + 1;
                 ActivePlane { depth, normal }
             }
@@ -179,7 +181,7 @@ impl TileFace {
     fn to_primitive(&self, tile: IVec3) -> (Plane3d, Vec3) {
         match *self {
             TileFace::Cube(cube_tile_face) => {
-                let normal = cube_tile_face.new_tile_offset().as_vec3();
+                let normal = cube_tile_face.as_ivec3().as_vec3();
                 let tile_position = tilemap_coord_to_center(tile) + normal * 0.5;
                 (
                     Plane3d {
@@ -196,29 +198,29 @@ impl TileFace {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum CubeTileFace {
-    Top,
-    Bottom,
-    Left,
-    Right,
-    Front,
-    Back,
-}
+// #[derive(Debug, Clone, Copy)]
+// pub enum CubeTileFace {
+//     Top = 0,
+//     Bottom = 1,
+//     Left = 2,
+//     Right = 3,
+//     Front = 4,
+//     Back = 5,
+// }
 
-impl CubeTileFace {
-    // NOTE: must be unit vector
-    pub fn new_tile_offset(&self) -> IVec3 {
-        match self {
-            CubeTileFace::Top => IVec3::Y,
-            CubeTileFace::Bottom => IVec3::NEG_Y,
-            CubeTileFace::Left => IVec3::NEG_X,
-            CubeTileFace::Right => IVec3::X,
-            CubeTileFace::Front => IVec3::Z,
-            CubeTileFace::Back => IVec3::NEG_Z,
-        }
-    }
-}
+// impl CubeTileFace {
+//     // NOTE: must be unit vector
+//     pub fn new_tile_offset(&self) -> IVec3 {
+//         match self {
+//             CubeTileFace::Top => IVec3::Y,
+//             CubeTileFace::Bottom => IVec3::NEG_Y,
+//             CubeTileFace::Left => IVec3::NEG_X,
+//             CubeTileFace::Right => IVec3::X,
+//             CubeTileFace::Front => IVec3::Z,
+//             CubeTileFace::Back => IVec3::NEG_Z,
+//         }
+//     }
+// }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TileHitData {
@@ -240,7 +242,7 @@ impl From<TileHitData> for Option<Arc<dyn HitDataExtra>> {
 fn update_hits(
     ray_map: Res<RayMap>,
     mut output_messages: MessageWriter<PointerHits>,
-    camera: Query<(&Camera, &mut SelectionState)>,
+    camera: Query<(&Camera, &mut ToolState)>,
     tilemap: Single<(Entity, &Tilemap)>,
     grid: Single<Entity, (With<InfiniteGrid>, Without<ActiveGrid>)>,
     active_grid: Single<Entity, (With<InfiniteGrid>, With<ActiveGrid>)>,
@@ -250,7 +252,7 @@ fn update_hits(
         let (camera, selection_state) = or_continue_quiet!(camera.get(ray_id.camera));
 
         let pick = match &*selection_state {
-            SelectionState::None => {
+            ToolState::TilePaint(_) | ToolState::Place(PlaceState::None) => {
                 if let Some(hit) = tilemap.ray_intersection(ray) {
                     Some((
                         tilemap_entity,
@@ -289,8 +291,8 @@ fn update_hits(
                         })
                 }
             }
-            SelectionState::Adding { active_plane, .. }
-            | SelectionState::Removing { active_plane, .. } => active_plane
+            ToolState::Place(PlaceState::Adding { active_plane, .. })
+            | ToolState::Place(PlaceState::Removing { active_plane, .. }) => active_plane
                 .ray_intersection(ray, ray_id)
                 .map(|hit| (*active_grid, hit)),
         };
@@ -369,35 +371,80 @@ impl ActivePlane {
 
 #[derive(Resource, Debug, Serialize, Deserialize)]
 pub struct TileSelections {
-    pub cube: [Option<FaceData>; 6],
+    pub shape_selection: ShapeSelection,
+    pub cube: [u32; 6],
     pub tile: u32,
     pub tool: ToolSelection,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum TileSelection {
-    One(u32),
-    Two([u32; 2])
 }
 
 impl Default for TileSelections {
     fn default() -> Self {
         Self {
-            cube: [Some(FaceData { tile_idx: 0 }); 6],
-            tile: 0,
-            tool: ToolSelection::Cube,
+            shape_selection: ShapeSelection::Cube,
+            cube: [0; 6],
+            tile: 2,
+            tool: ToolSelection::Place,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ToolSelection {
+impl TileSelections {
+    pub fn new_tile_data(&self) -> TileData {
+        match self.shape_selection {
+            ShapeSelection::Cube => {
+                TileData {
+                    tile_type: TileType::Cube(self.cube)
+                }
+            },
+        }
+    }
+
+    pub fn set_active_tool(
+        &mut self,
+        tool: ToolSelection,
+        tool_state: &mut ToolState,
+        history: &mut History,
+        tool_variants: &mut Query<&mut ButtonVariant, With<ToolButton>>,
+        new_tool_entity: Entity,
+    ) {
+        if self.tool == tool {
+            return;
+        }
+
+        for mut variant in tool_variants.iter_mut() {
+            *variant = ButtonVariant::Normal;
+        }
+        *tool_variants.get_mut(new_tool_entity).unwrap() = ButtonVariant::Primary;
+
+        self.tool = tool;
+
+        tool_state.finalize(history);
+
+        match self.tool {
+            ToolSelection::Place => {
+                *tool_state = ToolState::Place(PlaceState::None);
+            },
+            ToolSelection::TilePaint => {
+                *tool_state = ToolState::TilePaint(TilePaintState::None);
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum ShapeSelection {
+    #[default]
     Cube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolSelection {
+    Place,
     TilePaint,
 }
 
-#[derive(Component, Default, Debug)]
-pub enum SelectionState {
+#[derive(Default, Debug)]
+pub enum PlaceState {
     #[default]
     None,
     Adding {
@@ -408,6 +455,90 @@ pub enum SelectionState {
         active_plane: ActivePlane,
         diff: RemovingDiff,
     },
+}
+
+#[derive(Component, Debug)]
+pub enum ToolState {
+    Place(PlaceState),
+    TilePaint(TilePaintState),
+}
+
+impl Default for ToolState {
+    fn default() -> Self {
+        Self::Place(PlaceState::default())
+    }
+}
+
+impl ToolState {
+    pub fn finalize(&mut self, history: &mut History) {
+        match self {
+            ToolState::Place(place_state) => {
+                match core::mem::replace(place_state, PlaceState::None) {
+                    PlaceState::None => return,
+                    PlaceState::Adding { active_plane: _, diff } => {
+                        history.queue(Box::new(diff));
+                    },
+                    PlaceState::Removing { active_plane: _, diff } => {
+                        history.queue(Box::new(diff));
+                    },
+                }
+            },
+            ToolState::TilePaint(tile_paint_state) => {
+                match core::mem::replace(tile_paint_state, TilePaintState::None) {
+                    TilePaintState::None => return,
+                    TilePaintState::Painting(painting_diff) => {
+                        history.queue(Box::new(painting_diff));
+                    },
+                }
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TilePaintState {
+    None,
+    Painting(PaintingDiff),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaintingDiff {
+    face: u32,
+    inserted: HashMap<(IVec3, u8), u32>,
+}
+
+#[typetag::serde]
+impl Undo for PaintingDiff {
+    fn undo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Redo> {
+        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+
+        for (&(pos, tile), &tile_idx) in self.inserted.iter() {
+            let _ = tilemap.set_tile(pos, tile, tile_idx);
+        }
+
+        self
+    }
+
+    fn clone_dyn(&self) -> Box<dyn Undo> {
+        Box::new(self.clone())
+    }
+}
+
+#[typetag::serde]
+impl Redo for PaintingDiff {
+    fn redo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Undo> {
+        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+
+        for (&(pos, tile), _) in self.inserted.iter() {
+            let _ = tilemap.set_tile(pos, tile, self.face);
+        }
+
+        self
+    }
+
+    fn clone_dyn(&self) -> Box<dyn Redo> {
+        Box::new(self.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,10 +630,11 @@ impl Redo for RemovingDiff {
 #[derive(Component)]
 struct ActiveGrid;
 
-fn on_drag_add_remove_tile(
+fn on_drag_active_grid(
     e: On<PointerMove>,
     mut tilemap: Single<&mut Tilemap>,
-    mut selection_state: Query<&mut SelectionState>,
+    mut tool_state: Query<&mut ToolState>,
+    tile_selections: Res<TileSelections>,
 ) {
     let PointerMove {
         entity: _,
@@ -513,14 +645,15 @@ fn on_drag_add_remove_tile(
 
     let tile_hit = *hit.extra_as::<TileHitData>().unwrap();
 
-    let mut selection_state = selection_state.get_mut(hit.camera).unwrap();
+    let mut selection_state = tool_state.get_mut(hit.camera).unwrap();
 
     match &mut *selection_state {
-        SelectionState::None => {}
-        SelectionState::Adding {
+        ToolState::TilePaint(_) => {}
+        ToolState::Place(PlaceState::None) => {}
+        ToolState::Place(PlaceState::Adding {
             active_plane: _,
             diff,
-        } => {
+        }) => {
             let new_tile_pos = tile_hit.tile + tile_hit.face.new_tile_offset();
 
             if diff.added.contains(&new_tile_pos) {
@@ -533,9 +666,7 @@ fn on_drag_add_remove_tile(
 
             let old_tile = tilemap.insert(
                 new_tile_pos,
-                TileData {
-                    tile_type: TileType::default_cube(),
-                },
+                tile_selections.new_tile_data(),
             );
 
             if let Some(old_tile) = old_tile {
@@ -544,10 +675,10 @@ fn on_drag_add_remove_tile(
                 diff.added.insert(new_tile_pos);
             }
         }
-        SelectionState::Removing {
+        ToolState::Place(PlaceState::Removing {
             active_plane: _,
             diff,
-        } => {
+        }) => {
             if diff.0.contains_key(&tile_hit.tile) {
                 return;
             }
@@ -559,11 +690,12 @@ fn on_drag_add_remove_tile(
     }
 }
 
-fn on_press_add_remove(
+/// On Press observer for either static grid or tilemap
+fn on_press_grid_tilemap(
     e: On<PointerPress>,
     tilemap: Single<(Entity, &mut Tilemap)>,
-    _commands: Commands,
-    mut selection_state: Query<&mut SelectionState>,
+    mut tool_state: Query<&mut ToolState>,
+    tile_selections: Res<TileSelections>,
 ) {
     let PointerPress {
         entity: _,
@@ -576,60 +708,81 @@ fn on_press_add_remove(
     let tile_hit = *hit.extra_as::<TileHitData>().unwrap();
     let (_tilemap_entity, mut tilemap) = tilemap.into_inner();
 
-    let mut selection_state = selection_state.get_mut(hit.camera).unwrap();
+    let mut tool_state = tool_state.get_mut(hit.camera).unwrap();
 
     let active_plane = tile_hit.active_plane();
 
-    match button {
-        PointerButton::Primary => {
-            let new_tile = tile_hit.tile + tile_hit.face.new_tile_offset();
+    match &mut *tool_state {
+        ToolState::TilePaint(tile_paint_state) => {
+            assert_matches!(tile_paint_state, TilePaintState::None);
 
-            let tile_data = TileData {
-                tile_type: TileType::default_cube(),
-            };
+            match tile_hit.face {
+                TileFace::Cube(face) => {
+                    dbg!(face);
+                    let replaced = tilemap.set_tile(tile_hit.tile, face as u8, tile_selections.tile);
 
-            let old_tile = tilemap.insert(new_tile, tile_data);
+                    let replaced = or_return!(replaced);
 
-            let diff = if let Some(old_tile) = old_tile {
-                AddingDiff {
-                    tile: tile_data,
-                    added: HashSet::new(),
-                    inserted: HashMap::from([(new_tile, old_tile)]),
+                    let diff = PaintingDiff {
+                        face: tile_selections.tile,
+                        inserted: HashMap::from([((tile_hit.tile, face as u8), replaced)]),
+                    };
+
+                    *tile_paint_state = TilePaintState::Painting(diff);
+                },
+                InfinitePlane(_) => {},
+            }
+        },
+        ToolState::Place(place_state) => {
+            assert_matches!(place_state, PlaceState::None);
+
+            match button {
+                PointerButton::Primary => {
+                    let new_tile = tile_hit.tile + tile_hit.face.new_tile_offset();
+
+                    let tile_data = tile_selections.new_tile_data();
+
+                    let old_tile = tilemap.insert(new_tile, tile_data);
+
+                    let diff = if let Some(old_tile) = old_tile {
+                        AddingDiff {
+                            tile: tile_data,
+                            added: HashSet::new(),
+                            inserted: HashMap::from([(new_tile, old_tile)]),
+                        }
+                    } else {
+                        AddingDiff {
+                            tile: tile_data,
+                            added: HashSet::from([new_tile]),
+                            inserted: HashMap::new(),
+                        }
+                    };
+
+                    *place_state = PlaceState::Adding { active_plane, diff };
+
+                    info!("Adding new tile and transition to Add: {:?}", active_plane);
                 }
-            } else {
-                AddingDiff {
-                    tile: tile_data,
-                    added: HashSet::from([new_tile]),
-                    inserted: HashMap::new(),
+                PointerButton::Secondary => {
+                    let old_tile = tilemap
+                        .remove_at(tile_hit.tile)
+                        .map(|tile| (tile_hit.tile, tile));
+
+                    *place_state = PlaceState::Removing {
+                        active_plane,
+                        diff: RemovingDiff(old_tile.into_iter().collect()),
+                    };
+
+                    info!("Remove tile and transition to Remove: {:?}", active_plane);
                 }
-            };
-
-            *selection_state = SelectionState::Adding { active_plane, diff };
-
-            info!("Adding new tile and transition to Add: {:?}", active_plane);
-        }
-        PointerButton::Secondary => {
-            let old_tile = tilemap
-                .remove_at(tile_hit.tile)
-                .map(|tile| (tile_hit.tile, tile));
-            // commands
-            //     .entity(tilemap_entity)
-            //     .queue(Tilemap::remove_at(tile_hit.tile));
-
-            *selection_state = SelectionState::Removing {
-                active_plane,
-                diff: RemovingDiff(old_tile.into_iter().collect()),
-            };
-
-            info!("Remove tile and transition to Remove: {:?}", active_plane);
-        }
-        PointerButton::Middle => {}
+                PointerButton::Middle => {}
+            }
+        },
     }
 }
 
-fn grid_on_release(
+fn on_release_finalize(
     e: On<PointerRelease>,
-    mut selection_state: Query<&mut SelectionState>,
+    mut tool_state: Query<&mut ToolState>,
     mut history: ResMut<History>,
 ) {
     let PointerRelease {
@@ -639,33 +792,20 @@ fn grid_on_release(
         hit,
     } = &*e;
 
-    let mut selection_state = selection_state.get_mut(hit.camera).unwrap();
+    println!("here");
 
-    let previous_state = core::mem::replace(&mut *selection_state, SelectionState::None);
+    let mut tool_state = tool_state.get_mut(hit.camera).unwrap();
 
-    match previous_state {
-        SelectionState::None => {
-            return;
-        }
-        SelectionState::Adding {
-            active_plane: _,
-            diff,
-        } => {
-            history.queue(Box::new(diff));
-        }
-        SelectionState::Removing {
-            active_plane: _,
-            diff,
-        } => {
-            history.queue(Box::new(diff));
-        }
-    }
+    tool_state.finalize(&mut history);
 
     println!("Released mouse and going to None state");
 }
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct TilemapCamera;
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct CurrentFileLabel;
 
 fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: Res<AssetServer>, window: Single<Entity, With<Window>>, mut images: ResMut<Assets<Image>>) {
 
@@ -682,8 +822,8 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             VIEWPORT_RENDER_LAYER,
         ))
         .observe(observe_draw_hit_gizmos)
-        .observe(on_press_add_remove)
-        .observe(grid_on_release);
+        .observe(on_press_grid_tilemap)
+        .observe(on_release_finalize);
 
     commands
         .spawn((
@@ -698,8 +838,8 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             VIEWPORT_RENDER_LAYER,
         ))
         .observe(observe_draw_hit_gizmos)
-        .observe(on_drag_add_remove_tile)
-        .observe(grid_on_release);
+        .observe(on_drag_active_grid)
+        .observe(on_release_finalize);
 
     commands
         .spawn((
@@ -708,7 +848,8 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             VIEWPORT_RENDER_LAYER,
         ))
         .observe(observe_draw_hit_gizmos)
-        .observe(on_press_add_remove)
+        .observe(on_press_grid_tilemap)
+        .observe(on_release_finalize)
         .observe(ScenePlugin::on_new_load_file)
         .observe(ScenePlugin::on_new_save_file);
 
@@ -725,7 +866,7 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
         },
         RenderTarget::Image(render_image_3d_handle.clone().into()),
         VIEWPORT_RENDER_LAYER,
-        SelectionState::default(),
+        ToolState::default(),
         SelectionGizmos::default(),
         TilemapCamera,
         // CameraMovement {
@@ -787,66 +928,6 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
 
     // let tile_node = ViewportNode::new(tile_camera);
 
-    fn nav_button(icon: &str) -> impl Scene {
-        fn hover_border(
-            e: On<PointerEnter>,
-            mut colors: Query<(&mut BorderColor, &mut BackgroundColor)>,
-        ) {
-            let (mut border, mut bg_color) = colors.get_mut(e.entity).unwrap();
-
-            *border = BorderColor::all(Color::srgb_u8(137, 137, 137));
-            *bg_color = BackgroundColor(Color::srgba_u8(137, 137, 137, 128));
-        }
-
-        fn exit_border(
-            e: On<PointerLeave>,
-            mut colors: Query<(&mut BorderColor, &mut BackgroundColor)>,
-        ) {
-            let (mut border, mut bg_color) = colors.get_mut(e.entity).unwrap();
-
-            *border = BorderColor::default();
-            *bg_color = BackgroundColor::default();
-        }
-
-        let icon = icon.to_owned();
-        bsn! {
-            Button
-            Node {
-                height: px(32),
-                width: px(32),
-                padding: px(4),
-                margin: px(2),
-                border: px(2),
-                box_sizing: BoxSizing::ContentBox,
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-            }
-            UiDebugOptions {
-                enabled: true,
-                // outline_border_box: true,
-                outline_content_box: true,
-                // outline_padding_box: true,
-            }
-            BorderColor
-            // Outline {
-            //     width: px(2),
-            //     color: Color::srgb_u8(137, 137, 137),
-            // }
-            BackgroundColor
-            Children [
-                Node {
-                    height: px(32),
-                    width: px(32),
-                }
-                ImageNode {
-                    image: icon,
-                }
-            ]
-            on(hover_border)
-            on(exit_border)
-        }
-    }
-
     #[derive(Component, Debug, Clone, FromTemplate)]
     struct TileHighlight {
         pub selected_outline: Entity,
@@ -855,7 +936,6 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
 
     let tile_view_render_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
     let tile_preview_handle = images.add(tile_view_render_image);
-
 
     commands.spawn_scene(bsn! {
         #Root
@@ -881,6 +961,16 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             }
             BackgroundColor(Color::srgb_u8(76, 70, 66))
             Children [
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: percent(100.0),
+                    // height: percent(100.0),
+                    align_self: AlignSelf::Center,
+                }
+                Text::new("New Scene")
+                TextLayout::justify(Justify::Center)
+                CurrentFileLabel
+                --
                 @FeathersButton {
                     @caption: bsn! { @caption("New") }
                 }
@@ -1074,6 +1164,10 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
             align_items: AlignItems::Start,
             row_gap: px(4),
         }
+        ToolButtons {
+            place: #PlaceButton,
+            tile_paint: #TilePaintButton,
+        }
         Children [
             // Tile Preview
             Node {
@@ -1121,6 +1215,7 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                 }
             ]
             --
+            #PlaceButton
             @FeathersButton {
                 @caption: bsn! {
                     Node {
@@ -1130,12 +1225,16 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                         image: "icons/cube.png"
                     }
                 }
+                @variant: ButtonVariant::Primary,
             }
             Node {
                 padding: UiRect::all(px(4.0)),
                 aspect_ratio: ratio,
             }
+            @activate_tool_button(ToolSelection::Place)
+            ToolButton
             --
+            #TilePaintButton
             @FeathersButton {
                 @caption: bsn! {
                     Node {
@@ -1150,10 +1249,64 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                 padding: UiRect::all(px(4.0)),
                 aspect_ratio: ratio,
             }
+            @activate_tool_button(ToolSelection::TilePaint)
+            ToolButton
         ]
     }
 }
 
+#[derive(Component, Debug, Clone, Default)]
+pub struct ToolButton;
+
+fn activate_tool_button(tool: ToolSelection) -> impl Scene {
+    let f = move |
+        e: On<Activate>,
+        mut tool_state: Single<&mut ToolState>,
+        mut history: ResMut<History>,
+        mut tile_selections: ResMut<TileSelections>,
+        mut tool_variants: Query<&mut ButtonVariant, With<ToolButton>>,
+        | {
+        tile_selections.set_active_tool(
+            tool,
+            &mut tool_state,
+            &mut history,
+            &mut tool_variants,
+            e.entity,
+        );
+    };
+
+    bsn! {
+        on(f)
+    }
+}
+
+#[derive(Component, Debug, Clone, FromTemplate)]
+pub struct ToolButtons {
+    pub place: Entity,
+    pub tile_paint: Entity,
+}
+
+impl ToolButtons {
+    pub fn keyboard_tool(
+        tool_buttons: Query<&ToolButtons>,
+        input: Res<ButtonInput<KeyCode>>,
+        mut commands: Commands,
+    ) {
+        if input.just_pressed(KeyCode::Digit1) {
+            for tools in tool_buttons.iter() {
+                commands.entity(tools.place)
+                    .trigger(|entity| Activate { entity });
+            }
+        }
+
+        if input.just_pressed(KeyCode::Digit2) {
+            for tools in tool_buttons.iter() {
+                commands.entity(tools.tile_paint)
+                    .trigger(|entity| Activate { entity });
+            }
+        }
+    }
+}
 
 pub fn intersect_plane_full(
     ray: &Ray3d,
@@ -1171,7 +1324,7 @@ pub fn intersect_plane_full(
 // fn keyboard_move_system
 
 fn mouse_move_system(
-    camera: Single<(&mut Transform, &Camera, &GlobalTransform), With<SelectionState>>,
+    camera: Single<(&mut Transform, &Camera, &GlobalTransform), With<ToolState>>,
     window: Single<&Window>,
     key_input: Res<ButtonInput<KeyCode>>,
     mouse_input: Res<ButtonInput<MouseButton>>,
@@ -1327,12 +1480,12 @@ impl FromWorld for MeshData {
 
 fn update_grid(
     mut active_grid: Single<(&mut Transform, &mut Visibility), With<ActiveGrid>>,
-    selection_state: Single<&SelectionState>,
+    selection_state: Single<&ToolState>,
 ) {
     let active_plane = match &*selection_state {
-        SelectionState::None => None,
-        SelectionState::Adding { active_plane, .. } => Some(*active_plane),
-        SelectionState::Removing { active_plane, .. } => Some(*active_plane),
+        ToolState::TilePaint(_) | ToolState::Place(PlaceState::None) => None,
+        ToolState::Place(PlaceState::Adding { active_plane, .. }) => Some(*active_plane),
+        ToolState::Place(PlaceState::Removing { active_plane, .. }) => Some(*active_plane),
     };
 
     match active_plane {
