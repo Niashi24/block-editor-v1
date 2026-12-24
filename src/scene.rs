@@ -3,19 +3,18 @@ use std::{
 };
 
 use bevy::{
-    app::{Plugin, PostStartup, Update}, asset::{AssetServer, Assets, Handle, uuid_handle}, color::Color, ecs::prelude::*, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
+    app::{Plugin, PostStartup, PostUpdate, Update}, asset::{Asset, AssetApp, AssetEvent, AssetEventSystems, AssetLoadError, AssetLoader, AssetMut, AssetServer, Assets, Handle, io::AssetReaderError, uuid_handle}, camera::visibility::Visibility, color::Color, ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld}, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, log::info, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, reflect::{Reflect, TypePath}, scene::{EntityCommandsSceneExt, Scene, SceneComponent, bsn, on}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
 };
-use bevy_egui::egui::epaint::tessellator::path;
 use relative_path::{RelativePath, RelativePathBuf};
 use ron::{extensions::Extensions, ser::PrettyConfig};
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, Whatever, whatever};
-use tiny_bail::or_return;
+// use snafu::{ResultExt, Whatever, whatever};
+use tiny_bail::{or_return, or_return_quiet};
 
-use crate::{AtlasView, CurrentFileLabel, ToolState, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}};
+use crate::{AtlasView, CurrentFileLabel, MainTilemap, TileSelections, ToolState, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
 use crate::{
     TilemapCamera,
-    tilemap::{self, Tilemap, TilemapData, TilemapImage},
+    tilemap::{self, Tilemap, SerializableTilemapData},
 };
 
 pub struct ScenePlugin;
@@ -46,254 +45,296 @@ impl Plugin for ScenePlugin {
 
         app.insert_resource(EditorData {
             save_data,
-            current_scene_path: None,
         })
+        .init_asset::<SceneAsset>()
+        .init_resource::<SceneLoadState>()
+        .register_asset_loader(SceneAssetLoader)
         .add_systems(PostStartup, Self::load_latest_scene)
         .add_systems(Update, (Self::load_keybind, Self::save_keybind))
+        .add_systems(PostUpdate, EditorScene::update_load_state.after(AssetEventSystems))
         .add_observer(make_new_scene);
+
+        let mut image_assets = app.world_mut().resource_mut::<Assets<SceneAsset>>();
+
+        image_assets
+            .insert(&Handle::default(), SceneAsset::default()).unwrap();
+
     }
 }
 
 pub const DEFAULT_TILEMAP_MATERIAL: Handle<StandardMaterial> = uuid_handle!("37ba1620-59c7-424e-8df3-5d8849dbd472");
 
-
 #[derive(Debug, Clone, Copy, Event)]
 pub struct NewScene;
 
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, Resource)]
+pub enum SceneLoadState {
+    #[default]
+    Normal,
+    LoadingScene(Handle<SceneAsset>),
+    LoadingTileset(Handle<TilesetAsset>),
+    LoadingTilesetImage(Handle<Image>),
+}
+
+impl SceneLoadState {
+    pub fn is_loading(&self) -> bool {
+        match self {
+            SceneLoadState::Normal => false,
+            SceneLoadState::LoadingScene(_) | SceneLoadState::LoadingTileset(_) | SceneLoadState::LoadingTilesetImage(_) => true,
+        }
+    }
+}
+
 fn make_new_scene(
     _: On<NewScene>,
-    mut editor_data: ResMut<EditorData>,
-    mut tilemap_entity: Single<(Entity, &mut Tilemap)>,
-    mut camera_entity: Single<&mut Transform, With<TilemapCamera>>,
-    // mut asset_server: Res<AssetServer>,
-    mut history: ResMut<History>,
+    mut scenes: ResMut<Assets<SceneAsset>>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+    mut editor_scene: Single<&mut EditorScene>,
+    mut commands: Commands,
 ) {
-    editor_data.current_scene_path = None;
-    *tilemap_entity.1 = Tilemap {
-        dirty: true,
+    let new_scene = scenes.add(SceneAsset {
+        tilemap: tilemaps.add(TilemapAsset::default()),
         ..default()
-    };
+    });
 
-    let camera_transform = Transform::from_xyz(0.0, 15.0, 15.0)
-        .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()));
-    **camera_entity = camera_transform;
-    *history = History::default();
+    editor_scene.0 = new_scene;
+
+    commands.queue(EditorScene::regenerate_scene());
 }
 
 impl ScenePlugin {
-    pub const LOAD_FILE_SETTINGS: FileDialogSettings = FileDialogSettings {
-        name: "Scene (.ron)",
-        extensions: &["ron"],
-    };
-
-    pub const SAVE_FILE_SETTINGS: FileDialogSettings = FileDialogSettings {
-        name: "Scene (.ron)",
-        extensions: &["ron"],
+    pub const LOAD_SAVE_SCENE_SETTINGS: FileDialogSettings = FileDialogSettings {
+        name: "BE Scene (.bes)",
+        extensions: &["bes"],
     };
 
     fn load_latest_scene(
-        mut commands: Commands,
-        mut editor_data: ResMut<EditorData>,
-        tilemap_entity: Single<(Entity, &mut Tilemap)>,
-        camera_entity: Single<&mut Transform, With<TilemapCamera>>,
+        editor_data: Res<EditorData>,
         asset_server: Res<AssetServer>,
-        history: ResMut<History>,
-        view_image: Single<&mut ImageNode, With<AtlasView>>,
-        mut text: Single<&mut Text, With<CurrentFileLabel>>,
+        mut load_state: ResMut<SceneLoadState>,
     ) {
         let path = or_return!(editor_data.save_data.recent_scenes.front()).clone();
 
-        let (tilemap_entity, mut tilemap) = tilemap_entity.into_inner();
-
-        editor_data.set_scene_path(path, &mut tilemap.data, &mut text);
-        Self::load(
-            &mut commands,
-            &mut editor_data,
-            &mut tilemap,
-            tilemap_entity,
-            camera_entity,
-            asset_server,
-            history,
-            view_image,
-        )
+        *load_state = SceneLoadState::LoadingScene(asset_server.load(path));
     }
 
     pub fn on_new_load_file(
         e: On<FileLoaded>,
-        mut commands: Commands,
-        mut editor_data: ResMut<EditorData>,
-        tilemap_entity: Single<(Entity, &mut Tilemap)>,
-        camera_entity: Single<&mut Transform, With<TilemapCamera>>,
         asset_server: Res<AssetServer>,
-        history: ResMut<History>,
-        view_image: Single<&mut ImageNode, With<AtlasView>>,
-        mut text: Single<&mut Text, With<CurrentFileLabel>>,
+        mut load_state: ResMut<SceneLoadState>,
     ) {
-        let (tilemap_entity, mut tilemap) = tilemap_entity.into_inner();
-
-        editor_data.set_scene_path(e.1.clone(), &mut tilemap.data, &mut text);
-        Self::load(
-            &mut commands,
-            &mut editor_data,
-            &mut tilemap,
-            tilemap_entity,
-            camera_entity,
-            asset_server,
-            history,
-            view_image,
-        );
+        *load_state = SceneLoadState::LoadingScene(asset_server.load(e.1.clone()));
     }
 
     fn load_keybind(
         mut commands: Commands,
-        mut tilemap_entity: Single<(Entity, &mut Tilemap)>,
+        scene_entity: Single<Entity, With<EditorScene>>,
         input: Res<ButtonInput<KeyCode>>,
     ) {
         if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyO) {
-            commands.entity(tilemap_entity.0)
-                .trigger(LoadFile::new(Self::LOAD_FILE_SETTINGS));
+            commands.entity(*scene_entity)
+                .trigger(LoadFile::new(Self::LOAD_SAVE_SCENE_SETTINGS));
         }
     }
 
-    pub fn load(
-        commands: &mut Commands,
-        mut editor_data: &mut EditorData,
-        mut tilemap: &mut Tilemap,
-        tilemap_entity: Entity,
-        mut camera_entity: Single<&mut Transform, With<TilemapCamera>>,
-        asset_server: Res<AssetServer>,
-        mut history: ResMut<History>,
-        mut view_image: Single<&mut ImageNode, With<AtlasView>>,
-    ) {
-        let path = or_return!(editor_data.current_scene_path.as_ref());
+    // pub fn load(
+    //     commands: &mut Commands,
+    //     editor_data: &mut EditorData,
+    //     mut tilemap: &mut Tilemap,
+    //     tilemap_entity: Entity,
+    //     mut camera_entity: Single<&mut Transform, With<TilemapCamera>>,
+    //     asset_server: Res<AssetServer>,
+    //     mut history: ResMut<History>,
+    //     mut view_image: Single<&mut ImageNode, With<AtlasView>>,
+    //     mut tile_selections: ResMut<TileSelections>,
+    // ) {
+    //     let path = or_return!(editor_data.current_scene_path.as_ref());
 
-        let Scene {
-            camera,
-            history: saved_history,
-            tilemap_data,
-        } = or_return!(Scene::load(path));
+    //     let SceneSerializable {
+    //         camera,
+    //         history: saved_history,
+    //         tilemap,
+    //     } = or_return!(SceneSerializable::load(path));
 
-        // tilemap_data.image = Some(TilemapImage {
-        //     path: String::from("atlas.png"),
-        //     image_width: 160,
-        //     image_height: 110,
-        //     tile_width: 16,
-        //     tile_height: 11,
-        // });
+    //     // tilemap_data.image = Some(TilemapImage {
+    //     //     path: String::from("atlas.png"),
+    //     //     image_width: 160,
+    //     //     image_height: 110,
+    //     //     tile_width: 16,
+    //     //     tile_height: 11,
+    //     // });
 
-        *tilemap = Tilemap::default();
+    //     *tilemap = Tilemap::default();
 
-        Self::set_tilemap_image(
-            tilemap_data.image,
-            &mut tilemap,
-            tilemap_entity,
-            &mut view_image,
-            &asset_server,
-            commands,
-            path.as_path()
-        );
+    //     Self::set_tilemap_image(
+    //         tilemap.image,
+    //         &mut tilemap,
+    //         tilemap_entity,
+    //         &mut view_image,
+    //         &asset_server,
+    //         commands,
+    //         path.as_path(),
+    //         &mut tile_selections,
+    //     );
 
-        for (tile, tile_data) in tilemap_data.tiles.into_iter() {
-            tilemap.insert(tile, tile_data);
-        }
+    //     for (tile, tile_data) in tilemap.tiles.into_iter() {
+    //         tilemap.insert(tile, tile_data);
+    //     }
 
-        *history = saved_history;
-        **camera_entity = Transform::from_isometry(camera);
-    }
+    //     *history = saved_history;
+    //     **camera_entity = Transform::from_isometry(camera);
+    // }
 
-    pub fn set_tilemap_image(
-        image: Option<TilemapImage>,
-        tilemap: &mut Tilemap,
-        tilemap_entity: Entity,
-        view_image: &mut ImageNode,
-        asset_server: &AssetServer,
-        commands: &mut Commands,
-        current_scene_path: &Path,
-    ) {
-        // let Some(image) = image else {
-        //     tilemap.data.image = None;
-        //     view_image.image = TRANSPARENT_IMAGE_HANDLE;
-        //     commands.entity(tilemap_entity)
-        //         .insert(MeshMaterial3d(DEFAULT_TILEMAP_MATERIAL));
-        //     return;
-        // };
+    // pub fn set_tilemap_image(
+    //     image: Option<TilemapImage>,
+    //     tilemap: &mut Tilemap,
+    //     tilemap_entity: Entity,
+    //     view_image: &mut ImageNode,
+    //     asset_server: &AssetServer,
+    //     commands: &mut Commands,
+    //     current_scene_path: &Path,
+    //     tile_selections: &mut TileSelections,
+    // ) {
+    //     // let Some(image) = image else {
+    //     //     tilemap.data.image = None;
+    //     //     view_image.image = TRANSPARENT_IMAGE_HANDLE;
+    //     //     commands.entity(tilemap_entity)
+    //     //         .insert(MeshMaterial3d(DEFAULT_TILEMAP_MATERIAL));
+    //     //     return;
+    //     // };
 
-        let (image_handle, mat) = match image.as_ref() {
-            None => {
-                (TRANSPARENT_IMAGE_HANDLE, DEFAULT_TILEMAP_MATERIAL)
-            }
-            Some(image) => {
-                let img_path = image.path.to_path(current_scene_path.parent().unwrap());
-                let img = asset_server.load(img_path);
+    //     let (image_handle, mat) = match image.as_ref() {
+    //         None => {
+    //             (TRANSPARENT_IMAGE_HANDLE, DEFAULT_TILEMAP_MATERIAL)
+    //         }
+    //         Some(image) => {
+    //             let img_path = image.path.to_path(current_scene_path.parent().unwrap());
+    //             let img = asset_server.load(img_path);
 
-                let mat = asset_server.add(StandardMaterial::from(img.clone()));
-                (img, mat)
-            }
-        };
+    //             let mat = asset_server.add(StandardMaterial::from(img.clone()));
+    //             (img, mat)
+    //         }
+    //     };
 
-        commands.entity(tilemap_entity)
-            .insert(MeshMaterial3d(mat));
-        view_image.image = image_handle;
-        tilemap.data.image = image;
+    //     commands.entity(tilemap_entity)
+    //         .insert(MeshMaterial3d(mat));
+    //     view_image.image = image_handle;
+    //     tilemap.data.tileset = image;
 
-
-    }
+    //     tile_selections.cube = [0; 6];
+    //     tile_selections.tile = 0;
+    // }
 
     pub fn on_new_save_file(
         e: On<FileSaved>,
         mut editor_data: ResMut<EditorData>,
-        mut tilemap: Single<&mut Tilemap>,
-        camera_entity: Single<&mut Transform, With<TilemapCamera>>,
-        history: ResMut<History>,
+        mut scene: Single<&mut EditorScene>,
+        asset_server: Res<AssetServer>,
+        mut scenes: ResMut<Assets<SceneAsset>>,
+        tilemaps: Res<Assets<TilemapAsset>>,
+        camera_entity: Single<&Transform, With<TilemapCamera>>,
+        history: Res<History>,
         mut text: Single<&mut Text, With<CurrentFileLabel>>,
-    ) {
+        mut tilemap: Single<&mut Tilemap, With<MainTilemap>>
+    ) -> Result<(), BevyError> {
         let FileSaved(_, path) = &*e;
 
-        editor_data.set_scene_path(path.clone(), &mut tilemap.data, &mut text);
+        {
+            let mut scene_asset = scenes.get_mut(&scene.0).context("get scene value")?;
 
-        Self::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
+            editor_data.set_scene_path(path.clone(), &mut text);
+
+            Self::update_and_save(
+                &mut scene_asset,
+                path.as_path(),
+                &tilemaps,
+                &camera_entity,
+                &history,
+            )?;
+        }
+
+        if scene.0.path().is_none_or(|p| p.path() != path) {
+            let scene_asset = scenes.remove(&scene.0).context("extract old scene value")?;
+
+            scene.0 = asset_server.add_with_path(path.clone(), scene_asset);
+            // tilemap.0 = scene.0.clone();
+        }
+
+        Ok(())
     }
 
     fn save_keybind(
-        editor_data: ResMut<EditorData>,
-        tilemap_entity: Single<(Entity, &Tilemap)>,
+        editor_scene: Single<(Entity, &EditorScene)>,
+        mut scenes: ResMut<Assets<SceneAsset>>,
         camera_entity: Single<&Transform, With<TilemapCamera>>,
+        tilemaps: Res<Assets<TilemapAsset>>,
         input: Res<ButtonInput<KeyCode>>,
-        history: ResMut<History>,
+        history: Res<History>,
+        tilemap: Single<&Tilemap, With<MainTilemap>>,
         mut commands: Commands,
-    ) {
-        let (tilemap_entity, tilemap) = tilemap_entity.into_inner();
+    ) -> Result<(), BevyError> {
+
+        let (scene_entity, editor_scene) = editor_scene.into_inner();
+
 
         if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyS) {
-            if editor_data.current_scene_path.is_some() && !input.pressed(KeyCode::ShiftLeft) {
-                Self::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
+            if let Some(path) = editor_scene.0.path() && !input.pressed(KeyCode::ShiftLeft) {
+                let mut scene = scenes.get_mut(&editor_scene.0).context("backing value for scene")?;
+
+                Self::update_and_save(
+                    &mut scene,
+                    path.path(),
+                    &tilemaps,
+                    &camera_entity,
+                    &history
+                )?;
             } else {
-                commands.entity(tilemap_entity)
-                    .trigger(SaveFile::new(Self::SAVE_FILE_SETTINGS));
+                commands.entity(scene_entity)
+                    .trigger(SaveFile::new(Self::LOAD_SAVE_SCENE_SETTINGS));
             }
         }
 
+        Ok(())
     }
 
-    pub fn save(
-        editor_data: &EditorData,
-        tilemap: &Tilemap,
+
+    pub fn update_and_save(
+        scene: &mut SceneAsset,
+        path: &Path,
+        tilemaps: &Assets<TilemapAsset>,
         camera_transform: &Transform,
         history: &History,
-    ) {
-        let path = or_return!(editor_data.current_scene_path.as_ref());
-        let tilemap_data = tilemap.data.clone();
-        let camera = camera_transform.to_isometry();
-        let scene = Scene {
-            tilemap_data,
-            camera,
-            history: history.clone(),
-        };
-        let result = scene.save(path);
-        if let Err(err) = result {
-            eprintln!("{err}");
-            eprintln!("{}", err.backtrace());
+    ) -> Result<(), BevyError> {
+
+        scene.camera = camera_transform.to_isometry();
+        scene.history = history.clone();
+
+        let saved_scene = SceneSerializable::from_scene(
+            &scene,
+            path,
+            tilemaps,
+        ).unwrap();
+
+        // dbg!(&saved_scene.tilemap);
+
+        saved_scene.save(path)?;
+        if let Some(tilemap_path) = scene.tilemap.path() && tilemap_path.path() != path {
+            let tilemap = tilemaps.get(&scene.tilemap)
+                .context("couldn't save tilemap: no value behind tilemap handle")?;
+
+            let tileset = tilemap.tileset.path()
+                .map(|p| p.path().relative_to(tilemap_path.path().parent().unwrap()).unwrap());
+
+            let data = SerializableTilemapData {
+                tiles: tilemap.tiles.clone(),
+                tileset,
+            };
+
+            data.save(tilemap_path.path())?;
         }
+
+        Ok(())
     }
 }
 
@@ -305,19 +346,10 @@ enum SelectionState {
 #[derive(Clone, Debug, Resource)]
 pub struct EditorData {
     save_data: EditorSaveData,
-    current_scene_path: Option<PathBuf>,
 }
 
 impl EditorData {
-    pub fn set_scene_path(&mut self, path: PathBuf, tilemap: &mut TilemapData, text: &mut Text) {
-        if let Some(old_path) = self.current_scene_path.replace(path.clone())
-            && let Some(img) = tilemap.image.as_mut()
-        {
-            let img_path = img.path.to_logical_path(old_path.parent().unwrap());
-            let new_path = img_path.relative_to(path.parent().unwrap());
-            img.path = new_path.unwrap();
-        }
-
+    pub fn set_scene_path(&mut self, path: PathBuf, text: &mut Text) {
         text.0 = path.file_prefix().unwrap().to_string_lossy().to_string();
 
         self.save_data.recent_scenes.retain(|x| x != &path);
@@ -325,8 +357,9 @@ impl EditorData {
         self.save_data.save();
     }
 
-    pub fn scene_path(&self) -> Option<&Path> {
-        self.current_scene_path.as_ref().map(|p| p.as_path())
+    pub fn remove_path(&mut self, path: &Path) {
+        self.save_data.recent_scenes.retain(|x| x != path);
+        self.save_data.save();
     }
 }
 
@@ -341,17 +374,297 @@ impl EditorSaveData {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Scene {
-    pub camera: Isometry3d,
-    pub history: History,
-    pub tilemap_data: TilemapData,
+#[derive(Clone, Debug, SceneComponent, FromTemplate, Reflect)]
+#[component(on_insert)]
+pub struct EditorScene(pub Handle<SceneAsset>);
+
+impl EditorScene {
+
+    fn scene() -> impl Scene {
+        bsn! {
+            Name("Scene")
+            Transform
+            Visibility
+            on(ScenePlugin::on_new_load_file)
+            on(ScenePlugin::on_new_save_file)
+            Children [
+                Name("Main Tilemap")
+                MainTilemap
+                VIEWPORT_RENDER_LAYER
+                Tilemap
+                TilemapCollision
+
+                on(observe_draw_hit_gizmos)
+                on(on_press_grid_tilemap)
+                on(on_drag_tilemap)
+                on(on_release_finalize)
+            ]
+        }
+    }
+
+    fn on_insert(mut world: DeferredWorld, _context: HookContext) {
+        // world.commands().run_system_cached(|
+        //     scene: Single<&EditorScene>,
+        //     mut editor_tilemap: Single<&mut Tilemap, With<MainTilemap>>,
+        //     mut camera: Single<&mut Transform, With<TilemapCamera>>,
+        //     mut history: ResMut<History>,
+        //     scenes: Res<Assets<SceneAsset>>,
+        //     | {
+        //     let scene = or_return_quiet!(scenes.get(&scene.0));
+
+        //     Self::regenerate_scene(
+        //         scene,
+        //         &mut editor_tilemap,
+        //         &mut camera,
+        //         &mut history,
+        //     )
+        // });
+    }
+
+    fn update_load_state(
+        mut scene: Single<&mut EditorScene>,
+        mut load_state: ResMut<SceneLoadState>,
+        asset_server: Res<AssetServer>,
+        mut commands: Commands,
+        mut editor_data: ResMut<EditorData>,
+        main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+        mut tilemaps: ResMut<Assets<TilemapAsset>>,
+        mut tilesets: ResMut<Assets<TilesetAsset>>,
+    ) {
+
+        use bevy::asset::RecursiveDependencyLoadState as RDLS;
+
+        match &*load_state {
+            SceneLoadState::Normal => {},
+            SceneLoadState::LoadingScene(scene_handle) => {
+                match asset_server.recursive_dependency_load_state(scene_handle) {
+                    RDLS::NotLoaded | RDLS::Loading => {},
+                    RDLS::Loaded => {
+                        let scene_handle = scene_handle.clone();
+                        info!("Finished loading scene `{}`", scene_handle.path().unwrap());
+                        scene.0 = scene_handle;
+
+
+                        commands.queue(EditorScene::regenerate_scene());
+
+                        *load_state = SceneLoadState::Normal;
+                    },
+                    RDLS::Failed(asset_load_error) => {
+                        match &*asset_load_error {
+                            AssetLoadError::AssetReaderError(AssetReaderError::NotFound(path)) => {
+                                editor_data.remove_path(path);
+                            }
+                            _ => {}
+                        }
+
+                        *load_state = SceneLoadState::Normal;
+                    },
+                }
+            },
+            SceneLoadState::LoadingTileset(tileset_handle) => {
+
+                match asset_server.recursive_dependency_load_state(tileset_handle) {
+                    RDLS::NotLoaded | RDLS::Loading => {},
+                    RDLS::Loaded => {
+                        let tileset_handle = tileset_handle.clone();
+                        info!("Finished loading tileset `{}`", tileset_handle.path().unwrap());
+
+                        let mut tilemap = tilemaps.get_mut(&main_tilemap.0).unwrap();
+                        tilemap.tileset = tileset_handle;
+
+                        *load_state = SceneLoadState::Normal;
+                    },
+                    RDLS::Failed(_) => {
+                        *load_state = SceneLoadState::Normal;
+                    },
+                }
+            },
+            SceneLoadState::LoadingTilesetImage(image_handle) => {
+                match asset_server.recursive_dependency_load_state(image_handle) {
+                    RDLS::NotLoaded | RDLS::Loading => {},
+                    RDLS::Loaded => {
+                        let image_handle = image_handle.clone();
+                        info!("Finished loading image `{}`", image_handle.path().unwrap());
+
+                        let tilemap = tilemaps.get(&main_tilemap.0).unwrap();
+                        let mut tileset = tilesets.get_mut(&tilemap.tileset).unwrap();
+                        tileset.image = image_handle;
+
+                        *load_state = SceneLoadState::Normal;
+                    },
+                    RDLS::Failed(_) => {
+                        *load_state = SceneLoadState::Normal;
+                    },
+                }
+            },
+        }
+    }
+
+    pub fn regenerate_scene() -> impl Command {
+        fn apply_scene(
+            scene: &SceneAsset,
+            editor_tilemap: &mut Tilemap,
+            camera_transform: &mut Transform,
+            history: &mut History,
+        ) {
+            editor_tilemap.0 = scene.tilemap.clone();
+            *camera_transform = Transform::from_isometry(scene.camera);
+            *history = scene.history.clone();
+        }
+
+
+        |w: &mut World| {
+            w.run_system_cached(|
+                scene: Single<&EditorScene>,
+                mut editor_tilemap: Single<&mut Tilemap, With<MainTilemap>>,
+                mut camera: Single<&mut Transform, With<TilemapCamera>>,
+                mut history: ResMut<History>,
+                scenes: Res<Assets<SceneAsset>>,
+                | {
+
+                info!("regenerating scene...");
+
+                let scene = or_return!(scenes.get(&scene.0));
+
+                apply_scene(
+                    scene,
+                    &mut editor_tilemap,
+                    &mut camera,
+                    &mut history,
+                )
+            })
+            .unwrap();
+        }
+    }
 }
 
-#[derive(Default, Serialize, Deserialize, Resource)]
+#[derive(Clone, Debug, Asset, TypePath)]
+pub struct SceneAsset {
+    pub camera: Isometry3d,
+    pub history: History,
+    pub tilemap: Handle<TilemapAsset>,
+}
+
+impl Default for SceneAsset {
+    fn default() -> Self {
+        SceneAsset {
+            camera: Transform::from_xyz(0.0, 15.0, 15.0)
+                .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
+                .to_isometry(),
+            history: Default::default(),
+            tilemap: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SceneSerializable {
+    pub camera: Isometry3d,
+    pub history: History,
+    pub tilemap: SceneTilemapRef,
+}
+
+impl SceneSerializable {
+    pub fn from_scene(
+        scene: &SceneAsset,
+        path: &Path,
+        tilemaps: &Assets<TilemapAsset>,
+    ) -> Result<Self, &'static str> {
+
+        let tilemap = match scene.tilemap.path() {
+            Some(tile_path) if tile_path.path() != path => {
+                let rel_path = tile_path.path().relative_to(path.parent().unwrap()).unwrap();
+                SceneTilemapRef::Reference(rel_path)
+            }
+            _ => {
+                let Some(tilemap) = tilemaps.get(&scene.tilemap) else {
+                    return Err("couldn't retrieve tilemap from handle");
+                };
+
+                let rel_tileset_path = tilemap.tileset.path()
+                    .map(|tileset_path| {
+                        tileset_path.path().relative_to(path.parent().unwrap()).unwrap()
+                    });
+
+                SceneTilemapRef::Embedded(SerializableTilemapData {
+                    tiles: tilemap.tiles.clone(),
+                    tileset: rel_tileset_path,
+                })
+            }
+        };
+
+        Ok(SceneSerializable {
+            camera: scene.camera,
+            history: scene.history.clone(),
+            tilemap,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SceneTilemapRef {
+    Embedded(SerializableTilemapData),
+    Reference(RelativePathBuf),
+}
+
+#[derive(TypePath)]
+struct SceneAssetLoader;
+
+impl AssetLoader for SceneAssetLoader {
+    type Asset = SceneAsset;
+
+    type Settings = ();
+
+    type Error = BevyError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn bevy::asset::io::Reader,
+        _: &Self::Settings,
+        load_context: &mut bevy::asset::LoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        let mut buffer = Vec::new();
+        reader.read_to_end(&mut buffer).await?;
+
+        let deserialized: SceneSerializable = ron::de::from_bytes(&buffer)?;
+
+        let tilemap: Handle<TilemapAsset> = match deserialized.tilemap {
+            SceneTilemapRef::Embedded(serializable_tilemap_data) => {
+                let tileset = serializable_tilemap_data.tileset
+                    .map(|ts| ts.to_logical_path(load_context.path().path().parent().unwrap()))
+                    .map(|ts| load_context.load::<TilesetAsset>(ts))
+                    .unwrap_or_default();
+
+                let tilemap = TilemapAsset {
+                    tiles: serializable_tilemap_data.tiles,
+                    tileset,
+                };
+
+                load_context.add_labeled_asset("Tilemap", tilemap)
+            },
+            SceneTilemapRef::Reference(path) => {
+                let path = path.to_logical_path(load_context.path().path().parent().unwrap());
+
+                load_context.load(path)
+            },
+        };
+
+        Ok(SceneAsset {
+            camera: deserialized.camera,
+            history: deserialized.history,
+            tilemap,
+        })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["bes"]
+    }
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Resource)]
 pub struct History {
-    history: Vec<Box<dyn Undo>>,
-    redo: Vec<Box<dyn Redo>>,
+    history: Vec<Box<dyn TilemapUndo>>,
+    redo: Vec<Box<dyn TilemapRedo>>,
 }
 
 impl Clone for History {
@@ -365,7 +678,7 @@ impl Clone for History {
 }
 
 impl History {
-    pub fn queue(&mut self, action: Box<dyn Undo>) {
+    pub fn queue(&mut self, action: Box<dyn TilemapUndo>) {
         self.history.push(action);
         self.redo.clear();
     }
@@ -374,9 +687,22 @@ impl History {
         move |mut tilemap_entity: EntityWorldMut<'_>| {
             let to_undo = or_return!(tilemap_entity.resource_mut::<History>().history.pop());
 
-            let redo = tilemap_entity.reborrow_scope(|tilemap_entity| to_undo.undo(tilemap_entity));
+            let result = tilemap_entity.resource_scope::<Assets<TilemapAsset>, Result<_, _>>(|world, mut tilemaps| {
+                let tilemap = world.get::<Tilemap>().unwrap();
+                let tilemap = tilemaps.get_mut(&tilemap.0);
 
-            tilemap_entity.resource_mut::<History>().redo.push(redo);
+                match tilemap {
+                    None => Err(to_undo),
+                    Some(tilemap) => {
+                        Ok(world.reborrow_scope(|w| to_undo.undo(tilemap, w)))
+                    }
+                }
+            });
+
+            match result {
+                Err(to_undo) => tilemap_entity.resource_mut::<History>().history.push(to_undo),
+                Ok(redo) => tilemap_entity.resource_mut::<History>().redo.push(redo),
+            };
         }
     }
 
@@ -384,66 +710,64 @@ impl History {
         move |mut tilemap_entity: EntityWorldMut<'_>| {
             let to_redo = or_return!(tilemap_entity.resource_mut::<History>().redo.pop());
 
-            let undo = tilemap_entity.reborrow_scope(|tilemap_entity| to_redo.redo(tilemap_entity));
+            let result = tilemap_entity.resource_scope::<Assets<TilemapAsset>, Result<_, _>>(|world, mut tilemaps| {
+                let tilemap = world.get::<Tilemap>().unwrap();
+                let tilemap = tilemaps.get_mut(&tilemap.0);
 
-            tilemap_entity.resource_mut::<History>().history.push(undo);
+                match tilemap {
+                    None => Err(to_redo),
+                    Some(tilemap) => Ok(world.reborrow_scope(|w| to_redo.redo(tilemap, w))),
+                }
+            });
+
+            match result {
+                Err(to_redo) => tilemap_entity.resource_mut::<History>().redo.push(to_redo),
+                Ok(undo) => tilemap_entity.resource_mut::<History>().history.push(undo),
+            };
         }
     }
 }
 
 #[typetag::serde]
-pub trait Redo: Send + Sync + 'static {
-    fn redo(self: Box<Self>, tilemap: EntityWorldMut) -> Box<dyn Undo>;
-    fn clone_dyn(&self) -> Box<dyn Redo>;
+pub trait TilemapRedo: core::fmt::Debug + Send + Sync + 'static {
+    fn redo(self: Box<Self>, tilemap: AssetMut<'_, TilemapAsset>, tilemap_world: EntityWorldMut) -> Box<dyn TilemapUndo>;
+    fn clone_dyn(&self) -> Box<dyn TilemapRedo>;
 }
 
 #[typetag::serde]
-pub trait Undo: Send + Sync + 'static {
-    fn undo(self: Box<Self>, tilemap: EntityWorldMut) -> Box<dyn Redo>;
-    fn clone_dyn(&self) -> Box<dyn Undo>;
+pub trait TilemapUndo: core::fmt::Debug + Send + Sync + 'static {
+    fn undo(self: Box<Self>, tilemap: AssetMut<'_, TilemapAsset>, tilemap_world: EntityWorldMut) -> Box<dyn TilemapRedo>;
+    fn clone_dyn(&self) -> Box<dyn TilemapUndo>;
 }
 
-impl Default for Scene {
+impl Default for SceneSerializable {
     fn default() -> Self {
         Self {
-            tilemap_data: Default::default(),
+            tilemap: SceneTilemapRef::Embedded(SerializableTilemapData::default()),
             camera: Default::default(),
             history: History::default(),
         }
     }
 }
 
-impl Scene {
-    pub fn save(&self, path: &Path) -> Result<(), Whatever> {
-        let file = File::create(path).whatever_context("create file")?;
+impl SceneSerializable {
+    pub fn save(&self, path: &Path) -> Result<(), BevyError> {
+        let file = File::create(path).context("create file")?;
         let mut file = BufWriter::new(file);
         ron::Options::default()
-            // .with_default_extension(Extensions::IMPLICIT_SOME)
-            .to_io_writer_pretty(&mut file, &self, PrettyConfig::new())
-            .with_whatever_context(|err| format!("write ron: {err}"))?;
+            .to_io_writer_pretty(&mut file, &self, PrettyConfig::new())?;
 
-        println!("Successfully saved.");
+        println!("Successfully saved scene.");
 
         Ok(())
     }
 
-    pub fn load(path: &Path) -> Result<Self, Whatever> {
-        let file = std::fs::File::open(path);
-        let file = match file {
-            Ok(file) => file,
-            Err(err) => {
-                // if err.kind() == std::io::ErrorKind::NotFound {
-                //     println!("tilemap not found. creating new tilemap");
-                //     return Ok(Scene::default());
-                // }
-                return whatever!(Err(err), "");
-            }
-        };
+    pub fn load(path: &Path) -> Result<Self, BevyError> {
+        let file = std::fs::File::open(path)?;
 
         let scene = ron::Options::default()
             .with_default_extension(Extensions::IMPLICIT_SOME)
-            .from_reader::<_, Scene>(file)
-            .with_whatever_context(|err| format!("deserialize ron: {err}"))?;
+            .from_reader::<_, SceneSerializable>(file)?;
 
         Ok(scene)
     }

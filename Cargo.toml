@@ -4,10 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = { version = "0.20", features = ["bevy_dev_tools", "bevy_camera_controller", "free_camera", "pan_camera", "debug", "render_dev_tools", "bevy_feathers"] }
+bevy = { git="https://github.com/bevyengine/bevy.git", features = ["bevy_dev_tools", "bevy_camera_controller", "free_camera", "pan_camera", "debug", "render_dev_tools", "bevy_feathers", "inspector"], rev="af4681ccfc36713b91d67143466790ad44f42fd0" }
 bytemuck = "1.25.0"
 gltf-json = { version = "1.4.1", features = ["KHR_texture_transform"] }
-wgpu-types = { version = "30.0", default-features = false }
 snafu = "0.9.0"
 serde = { version = "1.0.228", features = ["serde_derive"] }
 parry3d = "0.26.1"
@@ -18,10 +17,7 @@ typetag = "0.2.23"
 toml = "1.1.8"
 rfd = "0.17.2"
 crossbeam-channel = "0.5.17"
-bevy-inspector-egui = "0.38.0"
-bevy_egui = { version = "0.43.1", features = ["bevy_ui", "picking"] }
 relative-path = { version = "2.0.3", features = ["serde"] }
-bevy_flair = "0.9.0"
 
 # Enable a small amount of optimization in the dev profile.
 [profile.dev]

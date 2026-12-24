@@ -1,0 +1,4 @@
+(
+    image: "../atlas.png/",
+    tile_size: (16, 11),
+)

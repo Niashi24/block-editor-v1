@@ -4,26 +4,29 @@
 //! as they provide a consistent reference for the orientation of objects
 //! and an evenly spaced grid to judge relative scale.
 
+mod file;
 mod scene;
 mod tilemap;
-mod file;
 
 use std::{assert_matches, env::current_dir, path::Path, sync::Arc};
 
 use bevy::{
-    camera::{RenderTarget, Viewport, visibility::RenderLayers}, color::palettes::{self, tailwind::{GRAY_500, GRAY_700}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, feathers::{FeathersPlugins, controls::{ButtonVariant, FeathersButton, FeathersSlider}, dark_theme::create_dark_theme, display::caption, theme::UiTheme}, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
+    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::tailwind::{GRAY_400, GRAY_500, GRAY_700, RED_400}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::TemplateContext, feathers::{
+        FeathersPlugins,
+        controls::{ButtonVariant, FeathersButton, FeathersSlider},
+        dark_theme::create_dark_theme,
+        display::caption,
+        theme::UiTheme,
+    }, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
         HitData, HitDataExtra, PointerHits,
         ray::{RayId, RayMap},
-    }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, ui::{debug::print_ui_layout_tree, ui_surface::UiSurface}, ui_widgets::{Activate, Button, ButtonPlugin}, window::{CursorIcon, CursorOptions},
+    }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, render::render_resource::TextureFormat, ui::debug::print_ui_layout_tree, ui_widgets::Activate, window::CursorIcon,
 };
 use serde::{Deserialize, Serialize};
-use tiny_bail::{or_continue, or_continue_quiet, or_return};
-use wgpu_types::TextureFormat;
-use bevy_inspector_egui::{quick::WorldInspectorPlugin};
-use bevy_egui::EguiPlugin;
+use tiny_bail::{or_continue_quiet, or_return, or_return_quiet};
 
 use crate::{
-    TileFace::InfinitePlane, file::{FileDialogPlugin, LoadFile, SaveFile}, scene::{EditorData, History, NewScene, Redo, ScenePlugin, Undo}, tilemap::{Dir, TileData, TileType, Tilemap, tilemap_coord_to_center},
+    TileFace::InfinitePlane, file::{FileDialogPlugin, FileLoaded, FileSaved, LoadFile, SaveFile}, scene::{EditorData, EditorScene, History, NewScene, SceneAsset, SceneLoadState, ScenePlugin, TilemapRedo, TilemapUndo}, tilemap::{Dir, TileData, TileType, Tilemap, TilemapAsset, TilemapCollision, TilemapPlugin, TilesetAsset, tilemap_coord_to_center},
 };
 
 const VIEWPORT_RENDER_LAYER: RenderLayers = RenderLayers::layer(0);
@@ -39,6 +42,7 @@ fn main() {
                     ..default()
                 }),
             InfiniteGridPlugin,
+            TilemapPlugin,
             ScenePlugin,
             // EguiPlugin::default(),
             // WorldInspectorPlugin::new(),
@@ -58,27 +62,33 @@ fn main() {
                 // place_system,
                 update_grid,
                 keyboard_funcs,
-                regenerate_dirty_tilemaps,
+                // regenerate_dirty_tilemaps,
                 update_hits,
                 draw_selection_gizmos,
-            ),
+                update_file_label,
+                update_current_tile_view,
+            )
+                .chain(),
         )
+        .add_systems(Update, update_atlas_view)
         .insert_resource(UiTheme(create_dark_theme()))
         .init_resource::<MeshData>()
         .init_resource::<History>()
         .init_resource::<TileSelections>()
-        .insert_gizmo_config(SelectionGizmosGroup, GizmoConfig {
-            render_layers: VIEWPORT_RENDER_LAYER,
-            ..default()
-        })
+        .insert_gizmo_config(
+            SelectionGizmosGroup,
+            GizmoConfig {
+                render_layers: VIEWPORT_RENDER_LAYER,
+                ..default()
+            },
+        )
         .run();
 }
-
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct SelectionGizmosGroup;
 
-fn observe_draw_hit_gizmos(event: On<PointerMove>, mut gizmos: Query<&mut SelectionGizmos>) {
+fn observe_draw_hit_gizmos(event: On<PointerMove>, mut gizmos: Query<&mut ToolGizmos>) {
     let PointerMove {
         entity: _,
         pointer: _,
@@ -90,59 +100,62 @@ fn observe_draw_hit_gizmos(event: On<PointerMove>, mut gizmos: Query<&mut Select
 
     let mut gizmos = gizmos.get_mut(hit.camera).unwrap();
 
-    *gizmos = SelectionGizmos::AddTerrain {
-        circle_iso: Isometry3d::new(
-            hit.position.unwrap(),
+    // *gizmos = ToolGizmos::AddTerrain {
+    //     circle_iso: Isometry3d::new(
+    //         hit.position.unwrap(),
+    //         Transform::default()
+    //             .looking_to(hit.normal.unwrap(), Vec3::Y)
+    //             .rotation,
+    //     ),
+    //     tile_pos: tile_hit.tile,
+    //     new_tile_pos: tile_hit.tile + tile_hit.face.new_tile_offset(),
+    // };
+
+    gizmos.last_hit = Some((tile_hit.tile, tile_hit.face, hit.position.unwrap()));
+}
+
+#[derive(Debug, Component, Clone, Default)]
+struct ToolGizmos {
+    last_hit: Option<(IVec3, TileFace, Vec3)>,
+}
+
+fn draw_selection_gizmos(
+    mut gizmos: Gizmos<SelectionGizmosGroup>,
+    tool_gizmos: Single<(&ToolGizmos, &ToolState)>,
+) {
+    let (tool_gizmos, tool_state) = tool_gizmos.into_inner();
+
+    let Some((tile, face, pos)) = tool_gizmos.last_hit else {
+        return;
+    };
+
+    gizmos.circle(
+        Isometry3d::new(
+            pos,
             Transform::default()
-                .looking_to(hit.normal.unwrap(), Vec3::Y)
+                .looking_to(face.new_tile_offset().as_vec3(), Dir3::Y)
                 .rotation,
         ),
-        tile_pos: tile_hit.tile,
-        new_tile_pos: tile_hit.tile + tile_hit.face.new_tile_offset(),
-    };
-}
+        0.125,
+        Color::WHITE,
+    );
 
-#[derive(Debug, Component, Default)]
-enum SelectionGizmos {
-    #[default]
-    None,
-    AddTerrain {
-        circle_iso: Isometry3d,
-        tile_pos: IVec3,
-        new_tile_pos: IVec3,
-    },
-    PaintTile {
-        tile_pos: IVec3,
-        face: TileFace,
-    },
-}
+    match &*tool_state {
+        ToolState::Place(_) => {
+            gizmos.cube(
+                Transform::from_translation(tilemap_coord_to_center(tile)),
+                Color::linear_rgb(1.0, 0.0, 0.0),
+            );
 
-fn draw_selection_gizmos(mut gizmos: Gizmos<SelectionGizmosGroup>, selection_gizmos: Query<&SelectionGizmos>) {
-    for selection in selection_gizmos.iter() {
-        match *selection {
-            SelectionGizmos::None => {}
-            SelectionGizmos::AddTerrain { circle_iso, tile_pos, new_tile_pos } => {
-                gizmos.circle(circle_iso, 0.125, Color::WHITE);
-
-                gizmos.cube(
-                    Transform::from_translation(tilemap_coord_to_center(tile_pos)),
-                    Color::linear_rgb(1.0, 0.0, 0.0),
-                );
-
-                gizmos.cube(
-                    Transform::from_translation(tilemap_coord_to_center(new_tile_pos)),
-                    Color::WHITE,
-                );
-            }
-            SelectionGizmos::PaintTile { tile_pos, face } => {
-                let (plane, position) = face.to_primitive(tile_pos);
-                gizmos
-                    .primitive_3d(
-                        &plane,
-                        Isometry3d::from_translation(position),
-                        palettes::css::GREEN,
-                    );
-            },
+            gizmos.cube(
+                Transform::from_translation(tilemap_coord_to_center(tile + face.new_tile_offset())),
+                Color::WHITE,
+            );
+        }
+        ToolState::TilePaint(_) => {
+            let (plane, position) = face.to_primitive(tile);
+            let isometry = Transform::from_translation(position).looking_to(plane.normal, Dir3::Y);
+            gizmos.rect(isometry.to_isometry(), plane.half_size * 2.0, Color::WHITE);
         }
     }
 }
@@ -190,10 +203,25 @@ impl TileFace {
                     },
                     tile_position,
                 )
-            },
-            InfinitePlane(ivec3) => {
-                todo!()
-            },
+            }
+            InfinitePlane(normal) => {
+                let normal = normal.as_vec3();
+                let tile_position = tilemap_coord_to_center(tile) + normal * 0.5;
+                (
+                    Plane3d {
+                        normal: Dir3::new_unchecked(normal),
+                        half_size: Vec2::splat(0.5),
+                    },
+                    tile_position,
+                )
+            }
+        }
+    }
+
+    fn tile_id(&self) -> Option<u8> {
+        match *self {
+            TileFace::Cube(cube_tile_face) => Some(cube_tile_face as u8),
+            TileFace::InfinitePlane(_) => None,
         }
     }
 }
@@ -243,7 +271,7 @@ fn update_hits(
     ray_map: Res<RayMap>,
     mut output_messages: MessageWriter<PointerHits>,
     camera: Query<(&Camera, &mut ToolState)>,
-    tilemap: Single<(Entity, &Tilemap)>,
+    tilemap: Single<(Entity, &TilemapCollision), With<MainTilemap>>,
     grid: Single<Entity, (With<InfiniteGrid>, Without<ActiveGrid>)>,
     active_grid: Single<Entity, (With<InfiniteGrid>, With<ActiveGrid>)>,
 ) {
@@ -309,16 +337,22 @@ fn keyboard_funcs(
     tilemap_entity: Single<(Entity, &Tilemap)>,
     input: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
-    ui_surface: Res<UiSurface>,
     editor_data: Res<EditorData>,
 ) {
-    if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyE) {
-        if let Some(scene_path) = editor_data.scene_path() {
-            tilemap_entity.1.data.export(Path::new("tilemap/tilemap.gltf"), scene_path.parent().unwrap());
-        } else {
-            tilemap_entity.1.data.export(Path::new("tilemap/tilemap.gltf"), current_dir().unwrap().as_path());
 
-        }
+    if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyE) {
+        println!("todo: export");
+        // if let Some(scene_path) = editor_data.scene_path() {
+        //     tilemap_entity.1.data.export(
+        //         Path::new("tilemap/tilemap.gltf"),
+        //         scene_path.parent().unwrap(),
+        //     );
+        // } else {
+        //     tilemap_entity.1.data.export(
+        //         Path::new("tilemap/tilemap.gltf"),
+        //         current_dir().unwrap().as_path(),
+        //     );
+        // }
     }
 
     if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyZ) {
@@ -330,7 +364,7 @@ fn keyboard_funcs(
     }
 
     if input.just_pressed(KeyCode::KeyP) {
-        print_ui_layout_tree(&*&ui_surface);
+        commands.queue(|w: &mut World| { print_ui_layout_tree(w); });
     }
 }
 
@@ -369,7 +403,7 @@ impl ActivePlane {
     }
 }
 
-#[derive(Resource, Debug, Serialize, Deserialize)]
+#[derive(Resource, Debug, Serialize, Deserialize, Reflect)]
 pub struct TileSelections {
     pub shape_selection: ShapeSelection,
     pub cube: [u32; 6],
@@ -391,10 +425,8 @@ impl Default for TileSelections {
 impl TileSelections {
     pub fn new_tile_data(&self) -> TileData {
         match self.shape_selection {
-            ShapeSelection::Cube => {
-                TileData {
-                    tile_type: TileType::Cube(self.cube)
-                }
+            ShapeSelection::Cube => TileData {
+                tile_type: TileType::Cube(self.cube),
             },
         }
     }
@@ -423,27 +455,27 @@ impl TileSelections {
         match self.tool {
             ToolSelection::Place => {
                 *tool_state = ToolState::Place(PlaceState::None);
-            },
+            }
             ToolSelection::TilePaint => {
                 *tool_state = ToolState::TilePaint(TilePaintState::None);
-            },
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Reflect)]
 pub enum ShapeSelection {
     #[default]
     Cube,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 pub enum ToolSelection {
     Place,
     TilePaint,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Clone, Debug)]
 pub enum PlaceState {
     #[default]
     None,
@@ -457,7 +489,7 @@ pub enum PlaceState {
     },
 }
 
-#[derive(Component, Debug)]
+#[derive(Component, Clone, Debug)]
 pub enum ToolState {
     Place(PlaceState),
     TilePaint(TilePaintState),
@@ -475,22 +507,30 @@ impl ToolState {
             ToolState::Place(place_state) => {
                 match core::mem::replace(place_state, PlaceState::None) {
                     PlaceState::None => return,
-                    PlaceState::Adding { active_plane: _, diff } => {
+                    PlaceState::Adding {
+                        active_plane: _,
+                        diff,
+                    } => {
                         history.queue(Box::new(diff));
-                    },
-                    PlaceState::Removing { active_plane: _, diff } => {
+                    }
+                    PlaceState::Removing {
+                        active_plane: _,
+                        diff,
+                    } => {
                         history.queue(Box::new(diff));
-                    },
+                    }
                 }
-            },
+            }
             ToolState::TilePaint(tile_paint_state) => {
                 match core::mem::replace(tile_paint_state, TilePaintState::None) {
                     TilePaintState::None => return,
                     TilePaintState::Painting(painting_diff) => {
-                        history.queue(Box::new(painting_diff));
-                    },
+                        if !painting_diff.inserted.is_empty() {
+                            history.queue(Box::new(painting_diff));
+                        }
+                    }
                 }
-            },
+            }
         }
     }
 }
@@ -501,16 +541,16 @@ pub enum TilePaintState {
     Painting(PaintingDiff),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Reflect, Serialize, Deserialize)]
 pub struct PaintingDiff {
     face: u32,
     inserted: HashMap<(IVec3, u8), u32>,
 }
 
 #[typetag::serde]
-impl Undo for PaintingDiff {
-    fn undo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Redo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapUndo for PaintingDiff {
+    fn undo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapRedo> {
+        // let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
 
         for (&(pos, tile), &tile_idx) in self.inserted.iter() {
             let _ = tilemap.set_tile(pos, tile, tile_idx);
@@ -519,15 +559,15 @@ impl Undo for PaintingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Undo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapUndo> {
         Box::new(self.clone())
     }
 }
 
 #[typetag::serde]
-impl Redo for PaintingDiff {
-    fn redo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Undo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapRedo for PaintingDiff {
+    fn redo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapUndo> {
+        // let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
 
         for (&(pos, tile), _) in self.inserted.iter() {
             let _ = tilemap.set_tile(pos, tile, self.face);
@@ -536,12 +576,12 @@ impl Redo for PaintingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Redo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapRedo> {
         Box::new(self.clone())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Reflect, Serialize, Deserialize)]
 pub struct AddingDiff {
     tile: TileData,
     added: HashSet<IVec3>,
@@ -549,9 +589,9 @@ pub struct AddingDiff {
 }
 
 #[typetag::serde]
-impl Undo for AddingDiff {
-    fn undo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Redo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapUndo for AddingDiff {
+    fn undo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapRedo> {
+        // let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
 
         for &pos in self.added.iter() {
             let _ = tilemap.remove_at(pos);
@@ -564,15 +604,15 @@ impl Undo for AddingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Undo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapUndo> {
         Box::new(self.clone())
     }
 }
 
 #[typetag::serde]
-impl Redo for AddingDiff {
-    fn redo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Undo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapRedo for AddingDiff {
+    fn redo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapUndo> {
+        // let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
 
         for &pos in self.added.iter() {
             tilemap.insert(pos, self.tile);
@@ -585,18 +625,18 @@ impl Redo for AddingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Redo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapRedo> {
         Box::new(self.clone())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Reflect, Serialize, Deserialize)]
 pub struct RemovingDiff(HashMap<IVec3, TileData>);
 
 #[typetag::serde]
-impl Undo for RemovingDiff {
-    fn undo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Redo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapUndo for RemovingDiff {
+    fn undo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapRedo> {
+        // let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
 
         for (&pos, &tile) in self.0.iter() {
             tilemap.insert(pos, tile);
@@ -605,15 +645,19 @@ impl Undo for RemovingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Undo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapUndo> {
         Box::new(self.clone())
     }
 }
 
 #[typetag::serde]
-impl Redo for RemovingDiff {
-    fn redo(self: Box<Self>, mut tilemap_world: EntityWorldMut) -> Box<dyn Undo> {
-        let tilemap = &mut *tilemap_world.get_mut::<Tilemap>().unwrap();
+impl TilemapRedo for RemovingDiff {
+    fn redo(self: Box<Self>, mut tilemap: AssetMut<'_, TilemapAsset>, _tilemap_world: EntityWorldMut) -> Box<dyn TilemapUndo> {
+        // let tilemap = tilemap_world.get::<Tilemap>().unwrap().0.clone();
+
+        // let mut tilemaps = tilemap_world.resource_mut::<Assets<TilemapAsset>>();
+
+        // let mut tilemap = tilemaps.get_mut(&tilemap).unwrap();
 
         for (&pos, _) in self.0.iter() {
             tilemap.remove_at(pos);
@@ -622,7 +666,7 @@ impl Redo for RemovingDiff {
         self
     }
 
-    fn clone_dyn(&self) -> Box<dyn Redo> {
+    fn clone_dyn(&self) -> Box<dyn TilemapRedo> {
         Box::new(self.clone())
     }
 }
@@ -632,9 +676,10 @@ struct ActiveGrid;
 
 fn on_drag_active_grid(
     e: On<PointerMove>,
-    mut tilemap: Single<&mut Tilemap>,
+    tilemap: Single<&Tilemap, With<MainTilemap>>,
     mut tool_state: Query<&mut ToolState>,
     tile_selections: Res<TileSelections>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
     let PointerMove {
         entity: _,
@@ -642,6 +687,8 @@ fn on_drag_active_grid(
         hit,
         delta: _,
     } = &*e;
+
+    let mut tilemap = or_return_quiet!(tilemaps.get_mut(&tilemap.0));
 
     let tile_hit = *hit.extra_as::<TileHitData>().unwrap();
 
@@ -664,10 +711,7 @@ fn on_drag_active_grid(
                 return;
             };
 
-            let old_tile = tilemap.insert(
-                new_tile_pos,
-                tile_selections.new_tile_data(),
-            );
+            let old_tile = tilemap.insert(new_tile_pos, tile_selections.new_tile_data());
 
             if let Some(old_tile) = old_tile {
                 entry.insert(old_tile);
@@ -690,12 +734,52 @@ fn on_drag_active_grid(
     }
 }
 
+fn on_drag_tilemap(
+    e: On<PointerMove>,
+    mouse_input: Res<ButtonInput<MouseButton>>,
+    tilemap: Single<&Tilemap, With<MainTilemap>>,
+    mut tool_state: Query<&mut ToolState>,
+    tile_selections: Res<TileSelections>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+) {
+    if !mouse_input.pressed(MouseButton::Left) {
+        return;
+    }
+
+    let mut tilemap = or_return_quiet!(tilemaps.get_mut(&tilemap.0));
+
+    let PointerMove {
+        entity: _,
+        pointer: _,
+        hit,
+        delta: _,
+    } = &*e;
+
+    let tile_hit = *hit.extra_as::<TileHitData>().unwrap();
+
+    let mut tool_state = tool_state.get_mut(hit.camera).unwrap();
+
+    match &mut *tool_state {
+        ToolState::Place(_) | ToolState::TilePaint(TilePaintState::None) => {}
+        ToolState::TilePaint(TilePaintState::Painting(painting)) => {
+            let face_id = or_return!(tile_hit.face.tile_id());
+            if let Entry::Vacant(entry) = painting.inserted.entry((tile_hit.tile, face_id)) {
+                let replaced =
+                    or_return!(tilemap.set_tile(tile_hit.tile, face_id, tile_selections.tile));
+
+                entry.insert(replaced);
+            }
+        }
+    }
+}
+
 /// On Press observer for either static grid or tilemap
 fn on_press_grid_tilemap(
     e: On<PointerPress>,
-    tilemap: Single<(Entity, &mut Tilemap)>,
+    tilemap: Single<(Entity, &Tilemap), With<MainTilemap>>,
     mut tool_state: Query<&mut ToolState>,
     tile_selections: Res<TileSelections>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
     let PointerPress {
         entity: _,
@@ -706,7 +790,9 @@ fn on_press_grid_tilemap(
     } = &*e;
 
     let tile_hit = *hit.extra_as::<TileHitData>().unwrap();
-    let (_tilemap_entity, mut tilemap) = tilemap.into_inner();
+    let (_tilemap_entity, t) = tilemap.into_inner();
+
+    let mut tilemap = or_return_quiet!(tilemaps.get_mut(&t.0));
 
     let mut tool_state = tool_state.get_mut(hit.camera).unwrap();
 
@@ -718,8 +804,8 @@ fn on_press_grid_tilemap(
 
             match tile_hit.face {
                 TileFace::Cube(face) => {
-                    dbg!(face);
-                    let replaced = tilemap.set_tile(tile_hit.tile, face as u8, tile_selections.tile);
+                    let replaced =
+                        tilemap.set_tile(tile_hit.tile, face as u8, tile_selections.tile);
 
                     let replaced = or_return!(replaced);
 
@@ -729,10 +815,15 @@ fn on_press_grid_tilemap(
                     };
 
                     *tile_paint_state = TilePaintState::Painting(diff);
-                },
-                InfinitePlane(_) => {},
+                }
+                InfinitePlane(_) => {
+                    *tile_paint_state = TilePaintState::Painting(PaintingDiff {
+                        face: tile_selections.tile,
+                        inserted: HashMap::new(),
+                    })
+                }
             }
-        },
+        }
         ToolState::Place(place_state) => {
             assert_matches!(place_state, PlaceState::None);
 
@@ -776,7 +867,7 @@ fn on_press_grid_tilemap(
                 }
                 PointerButton::Middle => {}
             }
-        },
+        }
     }
 }
 
@@ -792,24 +883,29 @@ fn on_release_finalize(
         hit,
     } = &*e;
 
-    println!("here");
-
     let mut tool_state = tool_state.get_mut(hit.camera).unwrap();
 
     tool_state.finalize(&mut history);
-
-    println!("Released mouse and going to None state");
 }
 
-#[derive(Component, Debug, Clone, Copy)]
+#[derive(Component, Default, Debug, Clone, Copy)]
 pub struct TilemapCamera;
 
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CurrentFileLabel;
 
-fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: Res<AssetServer>, window: Single<Entity, With<Window>>, mut images: ResMut<Assets<Image>>) {
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+pub struct MainTilemap;
 
-
+fn setup_system(
+    mut commands: Commands,
+    mesh_data: Res<MeshData>,
+    asset_server: Res<AssetServer>,
+    window: Single<Entity, With<Window>>,
+    mut images: ResMut<Assets<Image>>,
+    mut scenes: ResMut<Assets<SceneAsset>>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+) {
     // UI Camera
     commands.spawn(Camera3d::default());
 
@@ -841,41 +937,43 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
         .observe(on_drag_active_grid)
         .observe(on_release_finalize);
 
-    commands
-        .spawn((
-            Tilemap::default(),
-            MeshMaterial3d(mesh_data.cube_material.clone()),
-            VIEWPORT_RENDER_LAYER,
-        ))
-        .observe(observe_draw_hit_gizmos)
-        .observe(on_press_grid_tilemap)
-        .observe(on_release_finalize)
-        .observe(ScenePlugin::on_new_load_file)
-        .observe(ScenePlugin::on_new_save_file);
 
-    let render_image_3d = Image::new_target_texture(0, 0, TextureFormat::Rgba8UnormSrgb, None);
-    let render_image_3d_handle = images.add(render_image_3d);
 
-    let camera_transform = Transform::from_xyz(0.0, 15.0, 15.0)
-        .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()));
-    let camera_3d = commands.spawn((
-        Camera3d::default(),
-        Camera {
-            order: -1,
-            ..Default::default()
-        },
-        RenderTarget::Image(render_image_3d_handle.clone().into()),
-        VIEWPORT_RENDER_LAYER,
-        ToolState::default(),
-        SelectionGizmos::default(),
-        TilemapCamera,
-        // CameraMovement {
-        //     translation: camera_transform.translation,
-        //     rotation: camera_transform.rotation,
-        // },
-        camera_transform,
-    ))
-    .id();
+    // commands
+    //     .spawn((
+    //         Tilemap::default(),
+    //         MainTilemap,
+    //         VIEWPORT_RENDER_LAYER,
+    //     ))
+    //     .observe(observe_draw_hit_gizmos)
+    //     .observe(on_press_grid_tilemap)
+    //     .observe(on_drag_tilemap)
+    //     .observe(on_release_finalize)
+    //     .observe(ScenePlugin::on_new_load_file)
+    //     .observe(ScenePlugin::on_new_save_file);
+
+
+    fn camera_3d() -> impl Scene {
+        bsn! {
+            template::<_, RenderTarget>(|ctx: &mut TemplateContext| {
+                let render_image_3d = Image::new_target_texture(0, 0, TextureFormat::Rgba8UnormSrgb, None);
+                let render_image_3d_handle = ctx.resource_mut::<Assets<Image>>()
+                    .add(render_image_3d);
+
+                Ok(RenderTarget::Image(ImageRenderTarget { handle: render_image_3d_handle, scale_factor: 1.0 }))
+            })
+            Camera3d::default()
+            Camera {
+                order: -1,
+            }
+            VIEWPORT_RENDER_LAYER
+            ToolState::default()
+            ToolGizmos::default()
+            TilemapCamera
+            Transform::from_xyz(0.0, 15.0, 15.0)
+                .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
+        }
+    }
 
     commands.insert_resource(GlobalAmbientLight {
         brightness: 80.0,
@@ -898,11 +996,7 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
         VIEWPORT_RENDER_LAYER,
     ));
 
-    commands.entity(*window)
-        .insert(CursorIcon::default());
-
-    let viewport_node = ViewportNode::new(camera_3d);
-
+    commands.entity(*window).insert(CursorIcon::default());
 
     // commands.spawn((
     //     Sprite::from_image(asset_server.load("atlas.png")),
@@ -934,10 +1028,21 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
         pub hovered_outline: Entity,
     }
 
-    let tile_view_render_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
+    let tile_view_render_image =
+        Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
     let tile_preview_handle = images.add(tile_view_render_image);
 
-    commands.spawn_scene(bsn! {
+    let new_scene = scenes.add(SceneAsset {
+        tilemap: tilemaps.add(TilemapAsset::default()),
+        ..default()
+    });
+
+    commands.spawn_scene_list(bsn_list! {
+        @EditorScene(new_scene)
+        --
+        #Camera3d
+        @camera_3d()
+        --
         #Root
         Node {
             position_type: PositionType::Absolute,
@@ -982,28 +1087,13 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
                     @caption: bsn! { @caption("Open") }
                 }
                 on(|_: On<Activate>, tilemap_entity: Single<Entity, With<Tilemap>>, mut commands: Commands| {
-                    commands.entity(*tilemap_entity).trigger(LoadFile::new(ScenePlugin::LOAD_FILE_SETTINGS));
+                    commands.entity(*tilemap_entity).trigger(LoadFile::new(ScenePlugin::LOAD_SAVE_SCENE_SETTINGS));
                 })
                 --
                 @FeathersButton {
                     @caption: bsn! { @caption("Save") }
                 }
-                on(|
-                    _: On<Activate>,
-                    tilemap: Single<(Entity, &Tilemap)>,
-                    mut commands: Commands,
-                    editor_data: Res<EditorData>,
-                    history: ResMut<History>,
-                    camera_entity: Single<&Transform, With<TilemapCamera>>,
-                | {
-                    let (tilemap_entity, tilemap) = tilemap.into_inner();
-
-                    if editor_data.scene_path().is_some() {
-                        ScenePlugin::save(&*editor_data, &*tilemap, &*camera_entity, &*history);
-                    } else {
-                        commands.entity(tilemap_entity).trigger(SaveFile::new(ScenePlugin::SAVE_FILE_SETTINGS));
-                    }
-                })
+                on(save_button_activate)
                 // --
                 // @nav_button("icons/save.png")
                 // --
@@ -1018,7 +1108,9 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
                 flex_direction: FlexDirection::Row,
             }
             Children [
-                viewport_node
+                ViewportNode {
+                    camera: Option::Some(#Camera3d)
+                }
                 Node {
                     height: Val::Percent(100.0),
                     flex_grow: 1.0,
@@ -1104,11 +1196,57 @@ fn setup_system(mut commands: Commands, mesh_data: Res<MeshData>, asset_server: 
             --
         ]
     });
+
+
+    commands.queue(EditorScene::regenerate_scene());
+}
+
+fn update_file_label(
+    file_label: Single<(&mut Text, &mut TextColor), With<CurrentFileLabel>>,
+    editor_scene: Single<Ref<EditorScene>>,
+    load_state: Res<SceneLoadState>,
+) {
+    let (mut file_label, mut text_color) = file_label.into_inner();
+
+    if editor_scene.is_changed() {
+        file_label.0 = editor_scene.0.path()
+            .map(|path| path.path().file_prefix().unwrap().to_string_lossy().to_string())
+            .unwrap_or_else(|| String::from("New Scene"));
+    }
+
+    if load_state.is_changed() {
+        text_color.0 = match load_state.is_loading() {
+            false => Color::WHITE,
+            true => GRAY_400.into(),
+        };
+    }
+}
+
+fn save_button_activate(
+    _: On<Activate>,
+    scene: Single<(Entity, &EditorScene)>,
+    mut commands: Commands,
+    mut scenes: ResMut<Assets<SceneAsset>>,
+    tilemaps: Res<Assets<TilemapAsset>>,
+    history: ResMut<History>,
+    camera_entity: Single<&Transform, With<TilemapCamera>>,
+) -> Result<(), BevyError> {
+    let (scene_entity, scene) = scene.into_inner();
+
+    if let Some(path) = scene.0.path() {
+        let mut scene = scenes.get_mut(&scene.0).context("no backing value for editor scene asset")?;
+
+        ScenePlugin::update_and_save(&mut scene, path.path(), &tilemaps, &camera_entity, &history)?;
+    } else {
+        commands.entity(scene_entity).trigger(SaveFile::new(ScenePlugin::LOAD_SAVE_SCENE_SETTINGS));
+    }
+
+    Ok(())
 }
 
 pub fn tile_picker() -> impl Scene {
-
     bsn! {
+        Name("Tile Picker")
         Node {
             position_type: PositionType::Absolute,
             top: px(16),
@@ -1121,37 +1259,255 @@ pub fn tile_picker() -> impl Scene {
         BorderColor::all(GRAY_500)
         BackgroundColor(GRAY_700)
         Children [
+            Name("Tile Picker Header")
             Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 width: percent(100.0),
-                height: px(32),
+                height: Val::MinContent,
+                flex_wrap: FlexWrap::Wrap,
             }
             Children [
-
+                Name("New Tileset Button")
                 @FeathersButton {
-                    @caption: bsn! { @caption("Open") }
+                    @caption: bsn! { @caption("New Tileset") }
                 }
-                on(|_: On<Activate>| {
-                    println!("Open");
+                on(|e: On<Activate>, mut commands: Commands| {
+                    commands.entity(e.entity)
+                        .trigger(SaveFile::new(file::FileDialogSettings {
+                            name: "Tileset (.tsr)",
+                            extensions: &["tsr"]
+                        }));
+                })
+                on(|
+                    e: On<FileSaved>,
+                    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+                    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+                    asset_server: Res<AssetServer>,
+                    | -> Result<(), BevyError> {
+
+                    let new_tileset = TilesetAsset { image: Handle::default(), tile_size: UVec2::splat(1) };
+
+                    new_tileset.save(&e.1)?;
+
+                    let new_tileset_handle = asset_server.add_with_path(e.1.clone(), new_tileset);
+
+                    tilemaps.get_mut(&main_tilemap.0).unwrap().tileset = new_tileset_handle;
+
+                    Ok(())
+                })
+                --
+                Name("Open Tileset Button")
+                @FeathersButton {
+                    @caption: bsn! { @caption("Open Tileset") }
+                }
+                on(|e: On<Activate>, mut commands: Commands| {
+                    commands.entity(e.entity)
+                        .trigger(LoadFile::new(file::FileDialogSettings {
+                            name: "Tileset (.tsr)",
+                            extensions: &["tsr"]
+                        }));
+                })
+                on(|
+                    e: On<FileLoaded>,
+                    mut scene_load_state: ResMut<SceneLoadState>,
+                    asset_server: Res<AssetServer>,
+                    | {
+
+                    let tileset_handle = asset_server.load(e.1.clone());
+
+                    *scene_load_state = SceneLoadState::LoadingTileset(tileset_handle);
+                })
+                --
+                Name("Save Tilemap Button")
+                @FeathersButton {
+                    @caption: bsn! { @caption("Save Tilemap") }
+                }
+                on(|
+                    _e: On<Activate>,
+                    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+                    tilemaps: Res<Assets<TilemapAsset>>,
+                    tilesets: Res<Assets<TilesetAsset>>,
+                    | -> Result<(), BevyError> {
+
+                    let tilemap = tilemaps.get(&main_tilemap.0).unwrap();
+
+                    let tileset = tilesets.get(&tilemap.tileset).unwrap();
+
+
+
+                    tileset.save(tilemap.tileset.path().context("tileset must have path")?.path())
+                })
+                --
+                Name("Open Image Button")
+                @FeathersButton {
+                    @caption: bsn! { @caption("Open Image") }
+                }
+                on(|e: On<Activate>, mut commands: Commands| {
+                    commands.entity(e.entity)
+                        .trigger(LoadFile::new(file::FileDialogSettings {
+                            name: "Image (.png)",
+                            extensions: &["png"]
+                        }));
+                })
+                on(|
+                    e: On<FileLoaded>,
+                    mut scene_load_state: ResMut<SceneLoadState>,
+                    asset_server: Res<AssetServer>,
+                    | {
+                    let image_handle = asset_server.load(e.1.clone());
+                    *scene_load_state = SceneLoadState::LoadingTilesetImage(image_handle);
                 })
             ]
             --
+            Name("Atlas View")
             Node {
                 width: percent(100.0),
-                padding: UiRect::all(px(4))
-                // flex_grow: 1.0,
+                padding: UiRect::all(px(4)),
             }
             ImageNode {
                 image: TRANSPARENT_IMAGE_HANDLE
             }
             AtlasView
+            on(hover_atlas_view)
+            on(press_atlas_view)
+            on(leave_atlas_view)
+            Children [
+                CurrentTileView
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(0),
+                    height: px(0),
+                }
+                Outline::new(px(1), px(0), RED_400.into())
+                Pickable::IGNORE
+                --
+                HoveredTileView
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(0),
+                    height: px(0),
+                }
+                Outline::new(px(1), px(0), Color::NONE)
+                Pickable::IGNORE
+            ]
         ]
     }
 }
 
 #[derive(Component, Default, Clone)]
 pub struct AtlasView;
+
+#[derive(Component, Default, Clone)]
+pub struct CurrentTileView;
+
+#[derive(Component, Default, Clone)]
+pub struct HoveredTileView;
+
+fn update_atlas_view(
+    main_tilemap: Single<Ref<Tilemap>, With<MainTilemap>>,
+    tilesets: Res<Assets<TilesetAsset>>,
+    tilemaps: Res<Assets<TilemapAsset>>,
+    images: Res<Assets<Image>>,
+    mut tileset_asset_events: MessageReader<AssetEvent<TilesetAsset>>,
+    atlas_view: Single<(&mut ImageNode, &mut Node), With<AtlasView>>,
+
+) {
+    let (mut atlas_view, mut atlas_view_node) = atlas_view.into_inner();
+
+    let tilemap_asset = tilemaps.get(&main_tilemap.0).unwrap();
+
+    for e in tileset_asset_events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::LoadedWithDependencies { id } = e {
+            info!("tilemap modified: {id} vs {}", &tilemap_asset.tileset.id());
+            if id == &tilemap_asset.tileset.id() {
+                info!("Updated atlas view");
+                let tileset_asset = tilesets.get(&tilemap_asset.tileset).unwrap();
+                atlas_view.image = tileset_asset.image.clone();
+                return;
+            }
+        }
+    }
+
+    if main_tilemap.is_changed() {
+        let tileset_asset = or_return!(tilesets.get(&tilemap_asset.tileset));
+        let image_asset = or_return!(images.get(&tileset_asset.image));
+
+        atlas_view_node.aspect_ratio = Some(image_asset.width() as f32 / image_asset.height() as f32);
+        atlas_view.image = tileset_asset.image.clone();
+    }
+}
+
+fn hover_atlas_view(
+    e: On<PointerMove>,
+    hovered_tile_view: Single<(&mut Node, &mut Outline), With<HoveredTileView>>,
+    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+    tilemaps: Res<Assets<TilemapAsset>>,
+    tilesets: Res<Assets<TilesetAsset>>,
+    images: Res<Assets<Image>>,
+) {
+    let (mut hovered_tile_node, mut outline) = hovered_tile_view.into_inner();
+
+    let tilemap = or_return!(tilemaps.get(&main_tilemap.0));
+    let tileset = or_return!(tilesets.get(&tilemap.tileset));
+    let image = or_return!(images.get(&tileset.image));
+    let uv = e.hit.position.unwrap().xy().map(|t| t + 0.5).to_array();
+    let i = tileset.iuv(image, uv);
+    let uv = tileset.uv(image, i);
+
+    hovered_tile_node.left = percent(uv[0][0] * 100.0);
+    hovered_tile_node.top = percent(uv[0][1] * 100.0);
+    hovered_tile_node.width = px(tileset.tile_size.x);
+    hovered_tile_node.height = px(tileset.tile_size.y);
+
+    outline.color = Color::WHITE;
+}
+
+fn press_atlas_view(
+    e: On<PointerPress>,
+    mut tile_selections: ResMut<TileSelections>,
+    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+    tilemaps: Res<Assets<TilemapAsset>>,
+    tilesets: Res<Assets<TilesetAsset>>,
+    images: Res<Assets<Image>>,
+) {
+    let tilemap = or_return!(tilemaps.get(&main_tilemap.0));
+    let tileset = or_return!(tilesets.get(&tilemap.tileset));
+    let image = or_return!(images.get(&tileset.image));
+    let uv = e.hit.position.unwrap().xy().map(|t| t + 0.5).to_array();
+    let i = tileset.iuv(image, uv);
+
+    tile_selections.tile = i;
+}
+
+fn leave_atlas_view(
+    e: On<PointerLeave>,
+    mut hovered_tile_view: Single<&mut Outline, With<HoveredTileView>>,
+) {
+    hovered_tile_view.color = Color::NONE;
+}
+
+fn update_current_tile_view(
+    tile_selections: Res<TileSelections>,
+    mut current_tile_view: Single<&mut Node, With<CurrentTileView>>,
+    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+    tilemaps: Res<Assets<TilemapAsset>>,
+    tilesets: Res<Assets<TilesetAsset>>,
+    images: Res<Assets<Image>>,
+) {
+
+    if tile_selections.is_changed() {
+        let tilemap = or_return!(tilemaps.get(&main_tilemap.0));
+        let tileset = or_return!(tilesets.get(&tilemap.tileset));
+        let image = or_return!(images.get(&tileset.image));
+        let uv = tileset.uv(&image, tile_selections.tile);
+
+        current_tile_view.left = percent(uv[0][0] * 100.0);
+        current_tile_view.top = percent(uv[0][1] * 100.0);
+        current_tile_view.width = px(tileset.tile_size.x);
+        current_tile_view.height = px(tileset.tile_size.y);
+    }
+}
 
 fn toolbar(preview_image: Handle<Image>) -> impl Scene {
     let ratio = Some(1.0);
@@ -1259,13 +1615,11 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
 pub struct ToolButton;
 
 fn activate_tool_button(tool: ToolSelection) -> impl Scene {
-    let f = move |
-        e: On<Activate>,
-        mut tool_state: Single<&mut ToolState>,
-        mut history: ResMut<History>,
-        mut tile_selections: ResMut<TileSelections>,
-        mut tool_variants: Query<&mut ButtonVariant, With<ToolButton>>,
-        | {
+    let f = move |e: On<Activate>,
+                  mut tool_state: Single<&mut ToolState>,
+                  mut history: ResMut<History>,
+                  mut tile_selections: ResMut<TileSelections>,
+                  mut tool_variants: Query<&mut ButtonVariant, With<ToolButton>>| {
         tile_selections.set_active_tool(
             tool,
             &mut tool_state,
@@ -1294,14 +1648,16 @@ impl ToolButtons {
     ) {
         if input.just_pressed(KeyCode::Digit1) {
             for tools in tool_buttons.iter() {
-                commands.entity(tools.place)
+                commands
+                    .entity(tools.place)
                     .trigger(|entity| Activate { entity });
             }
         }
 
         if input.just_pressed(KeyCode::Digit2) {
             for tools in tool_buttons.iter() {
-                commands.entity(tools.tile_paint)
+                commands
+                    .entity(tools.tile_paint)
                     .trigger(|entity| Activate { entity });
             }
         }
@@ -1431,7 +1787,6 @@ fn mouse_move_system(
     }
     camera_transform.rotate_y(rotation);
 
-
     if key_input.just_pressed(KeyCode::Numpad2) {
         camera_transform.rotation = Quat::from_rotation_x(-45.0f32.to_radians());
     } else if key_input.just_pressed(KeyCode::Numpad1) {
@@ -1500,22 +1855,5 @@ fn update_grid(
                 active_grid.0.rotation = Quat::IDENTITY;
             }
         }
-    }
-}
-
-fn regenerate_dirty_tilemaps(
-    mut tilemaps: Query<(&mut Tilemap, &mut Mesh3d)>,
-    mut meshes: ResMut<Assets<Mesh>>,
-) {
-    for (mut tilemap, mut mesh_3d) in tilemaps.iter_mut() {
-        if !tilemap.dirty {
-            continue;
-        }
-
-        let mesh = tilemap.data.create_mesh();
-        let mesh = meshes.add(mesh);
-        mesh_3d.0 = mesh;
-
-        tilemap.dirty = false;
     }
 }
