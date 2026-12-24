@@ -11,7 +11,7 @@ mod tilemap;
 use std::{assert_matches, env::current_dir, path::Path, sync::Arc};
 
 use bevy::{
-    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::tailwind::{GRAY_400, GRAY_500, GRAY_700, RED_400}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::TemplateContext, feathers::{
+    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::tailwind::{GRAY_400, GRAY_500, GRAY_700, RED_400, RED_800}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::TemplateContext, feathers::{
         FeathersPlugins,
         controls::{ButtonVariant, FeathersButton, FeathersSlider},
         dark_theme::create_dark_theme,
@@ -44,14 +44,8 @@ fn main() {
             InfiniteGridPlugin,
             TilemapPlugin,
             ScenePlugin,
-            // EguiPlugin::default(),
-            // WorldInspectorPlugin::new(),
             FeathersPlugins,
             FileDialogPlugin,
-            // FpsOverlayPlugin {
-            //     ..Default::default()
-            // },
-            //
         ))
         .add_systems(Startup, setup_system)
         .add_systems(
@@ -67,6 +61,7 @@ fn main() {
                 draw_selection_gizmos,
                 update_file_label,
                 update_current_tile_view,
+                TileSelections::on_tile_selection_changed,
             )
                 .chain(),
         )
@@ -403,7 +398,7 @@ impl ActivePlane {
     }
 }
 
-#[derive(Resource, Debug, Serialize, Deserialize, Reflect)]
+#[derive(Resource, Clone, Debug, Serialize, Deserialize, Reflect)]
 pub struct TileSelections {
     pub shape_selection: ShapeSelection,
     pub cube: [u32; 6],
@@ -416,13 +411,46 @@ impl Default for TileSelections {
         Self {
             shape_selection: ShapeSelection::Cube,
             cube: [0; 6],
-            tile: 2,
+            tile: 0,
             tool: ToolSelection::Place,
         }
     }
 }
 
 impl TileSelections {
+    pub fn on_tile_selection_changed(
+        selections: Res<TileSelections>,
+        tool_state: Single<&mut ToolState>,
+        mut history: ResMut<History>,
+        mut tool_variants: Query<(&mut ButtonVariant, &ToolButton)>,
+    ) {
+        if !selections.is_changed() {
+            return;
+        }
+
+        let mut tool_state = tool_state.into_inner();
+
+        for (mut variant, tool_button) in tool_variants.iter_mut() {
+            *variant = if tool_button.0 == selections.tool {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Normal
+            }
+        }
+
+        tool_state.finalize(&mut history);
+
+        match selections.tool {
+            ToolSelection::Place => {
+                *tool_state = ToolState::Place(PlaceState::None);
+            }
+            ToolSelection::TilePaint => {
+                *tool_state = ToolState::TilePaint(TilePaintState::None);
+            }
+        }
+
+    }
+
     pub fn new_tile_data(&self) -> TileData {
         match self.shape_selection {
             ShapeSelection::Cube => TileData {
@@ -431,36 +459,62 @@ impl TileSelections {
         }
     }
 
-    pub fn set_active_tool(
-        &mut self,
-        tool: ToolSelection,
-        tool_state: &mut ToolState,
-        history: &mut History,
-        tool_variants: &mut Query<&mut ButtonVariant, With<ToolButton>>,
-        new_tool_entity: Entity,
-    ) {
-        if self.tool == tool {
-            return;
-        }
+    // pub fn set_active_tool(
+    //     &mut self,
+    //     tool: ToolSelection,
+    //     tool_state: &mut ToolState,
+    //     history: &mut History,
+    //     tool_variants: &mut Query<&mut ButtonVariant, With<ToolButton>>,
+    //     new_tool_entity: Entity,
+    // ) {
+    //     if self.tool == tool {
+    //         return;
+    //     }
 
-        for mut variant in tool_variants.iter_mut() {
-            *variant = ButtonVariant::Normal;
-        }
-        *tool_variants.get_mut(new_tool_entity).unwrap() = ButtonVariant::Primary;
+    //     for mut variant in tool_variants.iter_mut() {
+    //         *variant = ButtonVariant::Normal;
+    //     }
+    //     *tool_variants.get_mut(new_tool_entity).unwrap() = ButtonVariant::Primary;
 
-        self.tool = tool;
+    //     self.tool = tool;
 
-        tool_state.finalize(history);
+    //     tool_state.finalize(history);
 
-        match self.tool {
-            ToolSelection::Place => {
-                *tool_state = ToolState::Place(PlaceState::None);
-            }
-            ToolSelection::TilePaint => {
-                *tool_state = ToolState::TilePaint(TilePaintState::None);
-            }
-        }
-    }
+    //     match self.tool {
+    //         ToolSelection::Place => {
+    //             *tool_state = ToolState::Place(PlaceState::None);
+    //         }
+    //         ToolSelection::TilePaint => {
+    //             *tool_state = ToolState::TilePaint(TilePaintState::None);
+    //         }
+    //     }
+    // }
+
+    // pub fn set(
+    //     &mut self,
+    //     selections: Self,
+    //     tool_state: &mut ToolState,
+    //     tool_variants: &mut Query<(&mut ButtonVariant, &ToolButton)>,
+    // ) {
+    //     for (mut variant, tool_button) in tool_variants.iter_mut() {
+    //         *variant = if tool_button.0 == selections.tool {
+    //             ButtonVariant::Primary
+    //         } else {
+    //             ButtonVariant::Normal
+    //         }
+    //     }
+
+    //     match selections.tool {
+    //         ToolSelection::Place => {
+    //             *tool_state = ToolState::Place(PlaceState::None);
+    //         }
+    //         ToolSelection::TilePaint => {
+    //             *tool_state = ToolState::TilePaint(TilePaintState::None);
+    //         }
+    //     }
+
+    //     *self = selections;
+    // }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Reflect)]
@@ -469,8 +523,9 @@ pub enum ShapeSelection {
     Cube,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 pub enum ToolSelection {
+    #[default]
     Place,
     TilePaint,
 }
@@ -1229,6 +1284,7 @@ fn save_button_activate(
     mut scenes: ResMut<Assets<SceneAsset>>,
     tilemaps: Res<Assets<TilemapAsset>>,
     history: ResMut<History>,
+    tile_selections: Res<TileSelections>,
     camera_entity: Single<&Transform, With<TilemapCamera>>,
 ) -> Result<(), BevyError> {
     let (scene_entity, scene) = scene.into_inner();
@@ -1236,7 +1292,7 @@ fn save_button_activate(
     if let Some(path) = scene.0.path() {
         let mut scene = scenes.get_mut(&scene.0).context("no backing value for editor scene asset")?;
 
-        ScenePlugin::update_and_save(&mut scene, path.path(), &tilemaps, &camera_entity, &history)?;
+        ScenePlugin::update_and_save(&mut scene, path.path(), &tilemaps, &camera_entity, &history, &tile_selections)?;
     } else {
         commands.entity(scene_entity).trigger(SaveFile::new(ScenePlugin::LOAD_SAVE_SCENE_SETTINGS));
     }
@@ -1379,7 +1435,7 @@ pub fn tile_picker() -> impl Scene {
                     width: px(0),
                     height: px(0),
                 }
-                Outline::new(px(1), px(0), RED_400.into())
+                Outline::new(px(1), px(0), RED_800.into())
                 Pickable::IGNORE
                 --
                 HoveredTileView
@@ -1457,8 +1513,8 @@ fn hover_atlas_view(
 
     hovered_tile_node.left = percent(uv[0][0] * 100.0);
     hovered_tile_node.top = percent(uv[0][1] * 100.0);
-    hovered_tile_node.width = px(tileset.tile_size.x);
-    hovered_tile_node.height = px(tileset.tile_size.y);
+    hovered_tile_node.width = percent(100.0 * (uv[1][0] - uv[0][0]));
+    hovered_tile_node.height = percent(100.0 * (uv[1][1] - uv[0][1]));
 
     outline.color = Color::WHITE;
 }
@@ -1481,7 +1537,7 @@ fn press_atlas_view(
 }
 
 fn leave_atlas_view(
-    e: On<PointerLeave>,
+    _e: On<PointerLeave>,
     mut hovered_tile_view: Single<&mut Outline, With<HoveredTileView>>,
 ) {
     hovered_tile_view.color = Color::NONE;
@@ -1504,8 +1560,8 @@ fn update_current_tile_view(
 
         current_tile_view.left = percent(uv[0][0] * 100.0);
         current_tile_view.top = percent(uv[0][1] * 100.0);
-        current_tile_view.width = px(tileset.tile_size.x);
-        current_tile_view.height = px(tileset.tile_size.y);
+        current_tile_view.width = percent(100.0 * (uv[1][0] - uv[0][0]));
+        current_tile_view.height = percent(100.0 * (uv[1][1] - uv[0][1]));
     }
 }
 
@@ -1587,8 +1643,8 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                 padding: UiRect::all(px(4.0)),
                 aspect_ratio: ratio,
             }
-            @activate_tool_button(ToolSelection::Place)
-            ToolButton
+            ToolButton(ToolSelection::Place)
+            on(activate_tool_button)
             --
             #TilePaintButton
             @FeathersButton {
@@ -1605,34 +1661,23 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                 padding: UiRect::all(px(4.0)),
                 aspect_ratio: ratio,
             }
-            @activate_tool_button(ToolSelection::TilePaint)
-            ToolButton
+            ToolButton(ToolSelection::TilePaint)
+            on(activate_tool_button)
         ]
     }
 }
 
-#[derive(Component, Debug, Clone, Default)]
-pub struct ToolButton;
-
-fn activate_tool_button(tool: ToolSelection) -> impl Scene {
-    let f = move |e: On<Activate>,
-                  mut tool_state: Single<&mut ToolState>,
-                  mut history: ResMut<History>,
-                  mut tile_selections: ResMut<TileSelections>,
-                  mut tool_variants: Query<&mut ButtonVariant, With<ToolButton>>| {
-        tile_selections.set_active_tool(
-            tool,
-            &mut tool_state,
-            &mut history,
-            &mut tool_variants,
-            e.entity,
-        );
-    };
-
-    bsn! {
-        on(f)
-    }
+fn activate_tool_button(
+    e: On<Activate>,
+    tool_button: Query<&ToolButton>,
+    mut tile_selections: ResMut<TileSelections>,
+) {
+    let tool_selection = or_return!(tool_button.get(e.entity)).0;
+    tile_selections.tool = tool_selection;
 }
+
+#[derive(Component, Debug, Clone, Default, Reflect)]
+pub struct ToolButton(pub ToolSelection);
 
 #[derive(Component, Debug, Clone, FromTemplate)]
 pub struct ToolButtons {

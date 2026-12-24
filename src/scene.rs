@@ -3,7 +3,7 @@ use std::{
 };
 
 use bevy::{
-    app::{Plugin, PostStartup, PostUpdate, Update}, asset::{Asset, AssetApp, AssetEvent, AssetEventSystems, AssetLoadError, AssetLoader, AssetMut, AssetServer, Assets, Handle, io::AssetReaderError, uuid_handle}, camera::visibility::Visibility, color::Color, ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld}, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, log::info, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, reflect::{Reflect, TypePath}, scene::{EntityCommandsSceneExt, Scene, SceneComponent, bsn, on}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
+    app::{Plugin, PostStartup, PostUpdate, Update}, asset::{Asset, AssetApp, AssetEvent, AssetEventSystems, AssetLoadError, AssetLoader, AssetMut, AssetServer, Assets, Handle, io::AssetReaderError, uuid_handle}, camera::visibility::Visibility, color::Color, ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld}, feathers::controls::ButtonVariant, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, log::info, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, reflect::{Reflect, TypePath}, scene::{EntityCommandsSceneExt, Scene, SceneComponent, bsn, on}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
 };
 use relative_path::{RelativePath, RelativePathBuf};
 use ron::{extensions::Extensions, ser::PrettyConfig};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 // use snafu::{ResultExt, Whatever, whatever};
 use tiny_bail::{or_return, or_return_quiet};
 
-use crate::{AtlasView, CurrentFileLabel, MainTilemap, TileSelections, ToolState, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
+use crate::{AtlasView, CurrentFileLabel, MainTilemap, TileSelections, ToolButton, ToolState, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
 use crate::{
     TilemapCamera,
     tilemap::{self, Tilemap, SerializableTilemapData},
@@ -235,6 +235,7 @@ impl ScenePlugin {
         tilemaps: Res<Assets<TilemapAsset>>,
         camera_entity: Single<&Transform, With<TilemapCamera>>,
         history: Res<History>,
+        tile_selections: Res<TileSelections>,
         mut text: Single<&mut Text, With<CurrentFileLabel>>,
         mut tilemap: Single<&mut Tilemap, With<MainTilemap>>
     ) -> Result<(), BevyError> {
@@ -251,6 +252,7 @@ impl ScenePlugin {
                 &tilemaps,
                 &camera_entity,
                 &history,
+                &tile_selections,
             )?;
         }
 
@@ -271,6 +273,7 @@ impl ScenePlugin {
         tilemaps: Res<Assets<TilemapAsset>>,
         input: Res<ButtonInput<KeyCode>>,
         history: Res<History>,
+        tile_selections: Res<TileSelections>,
         tilemap: Single<&Tilemap, With<MainTilemap>>,
         mut commands: Commands,
     ) -> Result<(), BevyError> {
@@ -287,7 +290,8 @@ impl ScenePlugin {
                     path.path(),
                     &tilemaps,
                     &camera_entity,
-                    &history
+                    &history,
+                    &tile_selections,
                 )?;
             } else {
                 commands.entity(scene_entity)
@@ -305,10 +309,12 @@ impl ScenePlugin {
         tilemaps: &Assets<TilemapAsset>,
         camera_transform: &Transform,
         history: &History,
+        tile_selections: &TileSelections,
     ) -> Result<(), BevyError> {
 
         scene.camera = camera_transform.to_isometry();
         scene.history = history.clone();
+        scene.selections = tile_selections.clone();
 
         let saved_scene = SceneSerializable::from_scene(
             &scene,
@@ -506,10 +512,15 @@ impl EditorScene {
             editor_tilemap: &mut Tilemap,
             camera_transform: &mut Transform,
             history: &mut History,
+            tile_selections: &mut TileSelections,
+            tool_state: &mut ToolState,
+            tool_variants: &mut Query<(&mut ButtonVariant, &ToolButton)>,
         ) {
-            editor_tilemap.0 = scene.tilemap.clone();
-            *camera_transform = Transform::from_isometry(scene.camera);
-            *history = scene.history.clone();
+            let SceneAsset { camera, history: scene_history, selections, tilemap } = scene;
+            editor_tilemap.0 = tilemap.clone();
+            *camera_transform = Transform::from_isometry(*camera);
+            *history = scene_history.clone();
+            *tile_selections = selections.clone();
         }
 
 
@@ -519,7 +530,10 @@ impl EditorScene {
                 mut editor_tilemap: Single<&mut Tilemap, With<MainTilemap>>,
                 mut camera: Single<&mut Transform, With<TilemapCamera>>,
                 mut history: ResMut<History>,
+                mut tile_selections: ResMut<TileSelections>,
                 scenes: Res<Assets<SceneAsset>>,
+                mut tool_state: Single<&mut ToolState>,
+                mut tool_variants: Query<(&mut ButtonVariant, &ToolButton)>
                 | {
 
                 info!("regenerating scene...");
@@ -531,6 +545,9 @@ impl EditorScene {
                     &mut editor_tilemap,
                     &mut camera,
                     &mut history,
+                    &mut tile_selections,
+                    &mut tool_state,
+                    &mut tool_variants,
                 )
             })
             .unwrap();
@@ -542,6 +559,7 @@ impl EditorScene {
 pub struct SceneAsset {
     pub camera: Isometry3d,
     pub history: History,
+    pub selections: TileSelections,
     pub tilemap: Handle<TilemapAsset>,
 }
 
@@ -552,6 +570,7 @@ impl Default for SceneAsset {
                 .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
                 .to_isometry(),
             history: Default::default(),
+            selections: TileSelections::default(),
             tilemap: Default::default(),
         }
     }
@@ -561,6 +580,7 @@ impl Default for SceneAsset {
 struct SceneSerializable {
     pub camera: Isometry3d,
     pub history: History,
+    pub selections: TileSelections,
     pub tilemap: SceneTilemapRef,
 }
 
@@ -596,6 +616,7 @@ impl SceneSerializable {
         Ok(SceneSerializable {
             camera: scene.camera,
             history: scene.history.clone(),
+            selections: scene.selections.clone(),
             tilemap,
         })
     }
@@ -652,6 +673,7 @@ impl AssetLoader for SceneAssetLoader {
         Ok(SceneAsset {
             camera: deserialized.camera,
             history: deserialized.history,
+            selections: deserialized.selections,
             tilemap,
         })
     }
@@ -744,6 +766,7 @@ impl Default for SceneSerializable {
     fn default() -> Self {
         Self {
             tilemap: SceneTilemapRef::Embedded(SerializableTilemapData::default()),
+            selections: TileSelections::default(),
             camera: Default::default(),
             history: History::default(),
         }

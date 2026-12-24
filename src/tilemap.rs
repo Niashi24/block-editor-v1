@@ -357,6 +357,9 @@ impl TilesetAsset {
 
     /// Goes from uv (0-1) to tile index
     pub fn iuv(&self, image: &Image, [u, v]: [f32; 2]) -> u32 {
+        if self.tile_size.x == 0 || self.tile_size.y == 0 {
+            return 0;
+        }
         let tiles_wide = image.width() / self.tile_size.x;
         let x = (tiles_wide as f32 * u) as u32;
         let tiles_high = image.height() / self.tile_size.y;
