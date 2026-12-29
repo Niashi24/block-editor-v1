@@ -20,7 +20,7 @@ use bevy::{
     }, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
         HitData, HitDataExtra, PointerHits,
         ray::{RayId, RayMap},
-    }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, render::render_resource::TextureFormat, ui::debug::print_ui_layout_tree, ui_widgets::Activate, window::CursorIcon,
+    }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, render::render_resource::TextureFormat, ui::debug::print_ui_layout_tree, ui_widgets::{Activate, SliderValue, ValueChange}, window::CursorIcon,
 };
 use serde::{Deserialize, Serialize};
 use tiny_bail::{or_continue_quiet, or_return, or_return_quiet};
@@ -58,6 +58,7 @@ fn main() {
                 keyboard_funcs,
                 // regenerate_dirty_tilemaps,
                 update_hits,
+                shape_tilemap_hits,
                 draw_selection_gizmos,
                 update_file_label,
                 update_current_tile_view,
@@ -931,6 +932,9 @@ pub struct MainTilemap;
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 pub struct ShapeTilemap;
 
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+pub struct ShapeTilemapPivot;
+
 fn setup_system(
     mut commands: Commands,
     window: Single<Entity, With<Window>>,
@@ -1015,18 +1019,36 @@ fn setup_system(
 
     fn shape_editor_scn() -> impl Scene {
         bsn! {
-            #ShapeTilemap
-            ShapeTilemap
-            template::<_, Tilemap>(|ctx: &mut TemplateContext| {
-                let mut shape_tilemap = TilemapAsset::default();
-                shape_tilemap.insert(IVec3::ZERO, TileData { tile_type: TileType::default_cube() });
-                let shape_tilemap_handle = ctx.resource_mut::<Assets<TilemapAsset>>()
-                    .add(shape_tilemap);
+            #ShapeTilemapPivot
+            ShapeTilemapPivot
+            Transform::from_translation(Vec3::new(0.5, 0.0, 0.5))
+            Visibility
+            Children [
+                #ShapeTilemap
+                ShapeTilemap
+                Transform::from_translation(Vec3::new(-0.5, 0.0, -0.5))
+                template::<_, Tilemap>(|ctx: &mut TemplateContext| {
+                    let mut shape_tilemap = TilemapAsset::default();
+                    shape_tilemap.insert(IVec3::ZERO, TileData { tile_type: TileType::default_cube() });
+                    let shape_tilemap_handle = ctx.resource_mut::<Assets<TilemapAsset>>()
+                        .add(shape_tilemap);
 
-                Ok(Tilemap(shape_tilemap_handle))
-            })
-            TilemapCollision
-            SHAPE_RENDER_LAYER
+                    Ok(Tilemap(shape_tilemap_handle))
+                })
+                TilemapCollision
+                SHAPE_RENDER_LAYER
+                on(|e: On<PointerPress>, mut tile_selections: ResMut<TileSelections>| {
+                    let hit_data = e.hit.extra_as::<TileHitData>().unwrap();
+                    match hit_data.face {
+                        TileFace::Cube(face) => {
+                            tile_selections.cube[face as usize] = tile_selections.tile;
+                        },
+                        TileFace::InfinitePlane(_) => {
+                            unreachable!();
+                        }
+                    }
+                })
+            ]
         }
     }
 
@@ -1511,11 +1533,25 @@ fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
                     camera: Option::Some(shape_camera_entity)
                 }
                 --
-                @FeathersSlider
+                @FeathersSlider {
+                    @min: -180.0,
+                    @max: 180.0,
+                }
+                SliderValue(0.0)
                 Node {
                     flex_grow: 0.0,
                     width: percent(100.0),
                 }
+                on(|
+                    value: On<ValueChange<f32>>,
+                    mut commands: Commands,
+                    mut shape_tilemap: Single<&mut Transform, With<ShapeTilemapPivot>>
+                    | {
+                    let value_round = (value.value / 15.0).round() * 15.0;
+                    shape_tilemap.rotation = Quat::from_rotation_y(value_round.to_radians());
+                    commands.entity(value.source)
+                        .insert(SliderValue(value_round));
+                })
             ]
             --
             #PlaceButton
@@ -1622,7 +1658,6 @@ fn mouse_move_system(
     accumulated_mouse_motion: Res<AccumulatedMouseMotion>,
     accumulated_mouse_scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
-    mut gizmos: Gizmos,
 ) {
     let (mut camera_transform, _camera, _camera_gb_transform) = camera.into_inner();
 
@@ -1775,5 +1810,51 @@ fn sync_shape_tileset(
     if shape_tilemap_asset.tileset != main_tilemap_asset.tileset {
         let tileset = main_tilemap_asset.tileset.clone();
         or_return!(tilemaps.get_mut(&shape_tilemap.0)).tileset = tileset;
+    }
+}
+
+fn shape_tilemap_hits(
+    ray_map: Res<RayMap>,
+    shape_tilemap: Single<(Entity, &TilemapCollision), With<ShapeTilemap>>,
+    shape_camera: Single<(Entity, &Camera), With<ShapeCamera>>,
+    mut output_messages: MessageWriter<PointerHits>,
+    mut gizmos: Gizmos,
+) {
+    let (tilemap_entity, tilemap_collision) = shape_tilemap.into_inner();
+    let (camera_entity, camera) = shape_camera.into_inner();
+    for (&ray_id, &ray) in ray_map.iter() {
+        dbg!(ray_id.camera);
+        if ray_id.camera != camera_entity {
+            return;
+        }
+        println!("3");
+
+        let hit = tilemap_collision.ray_intersection(ray)
+            .map(|hit| {
+
+                let (plane, position) = hit.face.to_primitive(hit.tile);
+                let isometry = Transform::from_translation(position).looking_to(plane.normal, Dir3::Y);
+                gizmos.rect(isometry.to_isometry(), plane.half_size * 2.0, Color::WHITE);
+
+                (
+                    tilemap_entity,
+                    HitData {
+                        camera: ray_id.camera,
+                        depth: hit.time_of_impact,
+                        position: Some(ray.get_point(hit.time_of_impact)),
+                        normal: Some(hit.hit_normal),
+                        extra: TileHitData {
+                            tile: hit.tile,
+                            face: hit.face,
+                        }.into(),
+                    }
+                )
+            });
+
+        output_messages.write(PointerHits {
+            pointer: ray_id.pointer,
+            picks: hit.as_slice().into(),
+            order: camera.order as f32,
+        });
     }
 }
