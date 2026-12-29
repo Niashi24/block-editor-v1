@@ -8,10 +8,10 @@ mod file;
 mod scene;
 mod tilemap;
 
-use std::{assert_matches, env::current_dir, path::Path, sync::Arc};
+use std::{assert_matches, sync::Arc};
 
 use bevy::{
-    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::tailwind::{GRAY_400, GRAY_500, GRAY_700, RED_400, RED_800}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::TemplateContext, feathers::{
+    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::{css::{BLUE, GREEN, RED}, tailwind::{GRAY_400, GRAY_500, GRAY_700, GREEN_500, RED_800}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::{EntityTemplate, TemplateContext}, feathers::{
         FeathersPlugins,
         controls::{ButtonVariant, FeathersButton, FeathersSlider},
         dark_theme::create_dark_theme,
@@ -26,11 +26,11 @@ use serde::{Deserialize, Serialize};
 use tiny_bail::{or_continue_quiet, or_return, or_return_quiet};
 
 use crate::{
-    TileFace::InfinitePlane, file::{FileDialogPlugin, FileLoaded, FileSaved, LoadFile, SaveFile}, scene::{EditorData, EditorScene, History, NewScene, SceneAsset, SceneLoadState, ScenePlugin, TilemapRedo, TilemapUndo}, tilemap::{Dir, TileData, TileType, Tilemap, TilemapAsset, TilemapCollision, TilemapPlugin, TilesetAsset, tilemap_coord_to_center},
+    TileFace::InfinitePlane, file::{FileDialogPlugin, FileLoaded, FileSaved, LoadFile, SaveFile}, scene::{EditorScene, History, NewScene, SceneAsset, SceneLoadState, ScenePlugin, TilemapRedo, TilemapUndo}, tilemap::{Dir, TileData, TileType, Tilemap, TilemapAsset, TilemapCollision, TilemapPlugin, TilesetAsset, tilemap_coord_to_center},
 };
 
 const VIEWPORT_RENDER_LAYER: RenderLayers = RenderLayers::layer(0);
-const TILE_VIEW_RENDER_LAYER: RenderLayers = RenderLayers::layer(1);
+const SHAPE_RENDER_LAYER: RenderLayers = RenderLayers::layer(1);
 
 fn main() {
     App::new()
@@ -61,13 +61,13 @@ fn main() {
                 draw_selection_gizmos,
                 update_file_label,
                 update_current_tile_view,
+                sync_shape_tileset,
                 TileSelections::on_tile_selection_changed,
             )
                 .chain(),
         )
         .add_systems(Update, update_atlas_view)
         .insert_resource(UiTheme(create_dark_theme()))
-        .init_resource::<MeshData>()
         .init_resource::<History>()
         .init_resource::<TileSelections>()
         .insert_gizmo_config(
@@ -221,30 +221,6 @@ impl TileFace {
     }
 }
 
-// #[derive(Debug, Clone, Copy)]
-// pub enum CubeTileFace {
-//     Top = 0,
-//     Bottom = 1,
-//     Left = 2,
-//     Right = 3,
-//     Front = 4,
-//     Back = 5,
-// }
-
-// impl CubeTileFace {
-//     // NOTE: must be unit vector
-//     pub fn new_tile_offset(&self) -> IVec3 {
-//         match self {
-//             CubeTileFace::Top => IVec3::Y,
-//             CubeTileFace::Bottom => IVec3::NEG_Y,
-//             CubeTileFace::Left => IVec3::NEG_X,
-//             CubeTileFace::Right => IVec3::X,
-//             CubeTileFace::Front => IVec3::Z,
-//             CubeTileFace::Back => IVec3::NEG_Z,
-//         }
-//     }
-// }
-
 #[derive(Debug, Clone, Copy)]
 pub struct TileHitData {
     pub tile: IVec3,
@@ -329,10 +305,9 @@ fn update_hits(
 }
 
 fn keyboard_funcs(
-    tilemap_entity: Single<(Entity, &Tilemap)>,
+    tilemap_entity: Single<(Entity, &Tilemap), With<MainTilemap>>,
     input: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
-    editor_data: Res<EditorData>,
 ) {
 
     if input.pressed(KeyCode::ControlLeft) && input.just_pressed(KeyCode::KeyE) {
@@ -905,8 +880,6 @@ fn on_press_grid_tilemap(
                     };
 
                     *place_state = PlaceState::Adding { active_plane, diff };
-
-                    info!("Adding new tile and transition to Add: {:?}", active_plane);
                 }
                 PointerButton::Secondary => {
                     let old_tile = tilemap
@@ -946,18 +919,21 @@ fn on_release_finalize(
 #[derive(Component, Default, Debug, Clone, Copy)]
 pub struct TilemapCamera;
 
+#[derive(Component, Default, Debug, Clone, Copy, Reflect)]
+pub struct ShapeCamera;
+
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CurrentFileLabel;
 
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 pub struct MainTilemap;
 
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+pub struct ShapeTilemap;
+
 fn setup_system(
     mut commands: Commands,
-    mesh_data: Res<MeshData>,
-    asset_server: Res<AssetServer>,
     window: Single<Entity, With<Window>>,
-    mut images: ResMut<Assets<Image>>,
     mut scenes: ResMut<Assets<SceneAsset>>,
     mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
@@ -992,22 +968,6 @@ fn setup_system(
         .observe(on_drag_active_grid)
         .observe(on_release_finalize);
 
-
-
-    // commands
-    //     .spawn((
-    //         Tilemap::default(),
-    //         MainTilemap,
-    //         VIEWPORT_RENDER_LAYER,
-    //     ))
-    //     .observe(observe_draw_hit_gizmos)
-    //     .observe(on_press_grid_tilemap)
-    //     .observe(on_drag_tilemap)
-    //     .observe(on_release_finalize)
-    //     .observe(ScenePlugin::on_new_load_file)
-    //     .observe(ScenePlugin::on_new_save_file);
-
-
     fn camera_3d() -> impl Scene {
         bsn! {
             template::<_, RenderTarget>(|ctx: &mut TemplateContext| {
@@ -1027,6 +987,46 @@ fn setup_system(
             TilemapCamera
             Transform::from_xyz(0.0, 15.0, 15.0)
                 .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
+        }
+    }
+
+    fn camera_shape_editor() -> impl Scene {
+        bsn! {
+            template::<_, RenderTarget>(|ctx: &mut TemplateContext| {
+                let render_image_3d = Image::new_target_texture(0, 0, TextureFormat::Rgba8UnormSrgb, None);
+                let render_image_3d_handle = ctx.resource_mut::<Assets<Image>>()
+                    .add(render_image_3d);
+
+                Ok(RenderTarget::Image(ImageRenderTarget { handle: render_image_3d_handle, scale_factor: 1.0 }))
+            })
+            Camera3d::default()
+            Camera {
+                order: -1,
+            }
+            SHAPE_RENDER_LAYER
+            ShapeCamera
+            Transform::from_translation(Vec3::new(0.0, 2.5, 2.5) + tilemap_coord_to_center(IVec3::ZERO))
+                .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
+            AmbientLight {
+                brightness: 1500.0
+            }
+        }
+    }
+
+    fn shape_editor_scn() -> impl Scene {
+        bsn! {
+            #ShapeTilemap
+            ShapeTilemap
+            template::<_, Tilemap>(|ctx: &mut TemplateContext| {
+                let mut shape_tilemap = TilemapAsset::default();
+                shape_tilemap.insert(IVec3::ZERO, TileData { tile_type: TileType::default_cube() });
+                let shape_tilemap_handle = ctx.resource_mut::<Assets<TilemapAsset>>()
+                    .add(shape_tilemap);
+
+                Ok(Tilemap(shape_tilemap_handle))
+            })
+            TilemapCollision
+            SHAPE_RENDER_LAYER
         }
     }
 
@@ -1053,40 +1053,6 @@ fn setup_system(
 
     commands.entity(*window).insert(CursorIcon::default());
 
-    // commands.spawn((
-    //     Sprite::from_image(asset_server.load("atlas.png")),
-    //     TILESET_RENDER_LAYER,
-    // ));
-
-    // let render_image_2d = Image::new_target_texture(0, 0, TextureFormat::Rgba8UnormSrgb, None);
-    // let render_image_2d_handle = images.add(render_image_2d);
-
-    // let tile_camera = commands.spawn((
-    //     Camera2d,
-    //     Camera {
-    //         order: -1,
-    //         ..Default::default()
-    //     },
-    //     RenderTarget::Image(render_image_2d_handle.into()),
-    //     TILESET_RENDER_LAYER,
-    // ))
-    //     .observe(|e: On<PointerMove>| {
-    //         dbg!(e.hit.position);
-    //     })
-    //     .id();
-
-    // let tile_node = ViewportNode::new(tile_camera);
-
-    #[derive(Component, Debug, Clone, FromTemplate)]
-    struct TileHighlight {
-        pub selected_outline: Entity,
-        pub hovered_outline: Entity,
-    }
-
-    let tile_view_render_image =
-        Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
-    let tile_preview_handle = images.add(tile_view_render_image);
-
     let new_scene = scenes.add(SceneAsset {
         tilemap: tilemaps.add(TilemapAsset::default()),
         ..default()
@@ -1097,6 +1063,11 @@ fn setup_system(
         --
         #Camera3d
         @camera_3d()
+        --
+        #CameraShapeEditor
+        @camera_shape_editor()
+        --
+        @shape_editor_scn()
         --
         #Root
         Node {
@@ -1149,12 +1120,6 @@ fn setup_system(
                     @caption: bsn! { @caption("Save") }
                 }
                 on(save_button_activate)
-                // --
-                // @nav_button("icons/save.png")
-                // --
-                // @nav_button("icons/undo.png")
-                // --
-                // @nav_button("icons/redo.png")
             ]
             --
             Node {
@@ -1173,82 +1138,9 @@ fn setup_system(
                 Children [
                     @tile_picker()
                     --
-                    @toolbar(tile_preview_handle)
+                    @toolbar(#CameraShapeEditor)
                 ]
-                --
-                // tile_node
-                // Node {
-                //     height: Val::Percent(100.0),
-                //     max_width: percent(50.0),
-                //     flex_grow: 1.0,
-                //     flex_direction: FlexDirection::Column,
-                //     align_items: AlignItems::Center,
-                //     justify_content: JustifyContent::Center,
-                // }
-                // BackgroundColor(Color::WHITE)
-                // Children [
-                //     BackgroundColor(Color::srgb_u8(76, 70, 66))
-                //     Node {
-                //         width: percent(100.0),
-                //         height: px(440),
-                //     }
-                //     ImageNode {
-                //         image: "atlas.png"
-                //     }
-                //     TileHighlight {
-                //         selected_outline: #TileActiveOutline,
-                //         hovered_outline: #TileOutline,
-                //     }
-                //     on(|e: On<PointerMove>, tile: Query<&TileHighlight>, mut node: Query<&mut Node>| {
-                //         let highlight = tile.get(e.entity).unwrap();
-                //         dbg!(e.hit.camera);
-                //         let mut node = node.get_mut(highlight.hovered_outline).unwrap();
-
-                //         let uv = e.hit.position.unwrap().truncate() + Vec2::splat(0.5);
-                //         let uv_i = (uv * 10.0).as_ivec2();
-
-                //         node.top = percent((uv_i.y as f32) * 10.0);
-                //         node.left = percent((uv_i.x as f32) * 10.0);
-                //     })
-                //     on(|e: On<PointerPress>, tile: Query<&TileHighlight>, mut node: Query<&mut Node>| {
-                //         let highlight = tile.get(e.entity).unwrap();
-                //         dbg!(e.hit.camera);
-                //         let mut node = node.get_mut(highlight.hovered_outline).unwrap();
-
-                //         let uv = e.hit.position.unwrap().truncate() + Vec2::splat(0.5);
-                //         let uv_i = (uv * 10.0).as_ivec2();
-
-                //         node.top = percent((uv_i.y as f32) * 10.0);
-                //         node.left = percent((uv_i.x as f32) * 10.0);
-                //     })
-                //     Children [
-                //         #TileOutline
-                //         Node {
-                //             position_type: PositionType::Absolute,
-                //             width: percent(10.0),
-                //             height: percent(10.0),
-                //         }
-                //         Outline {
-                //             width: px(2),
-                //             color: Color::srgb_u8(255, 0, 0),
-                //         }
-                //         Pickable::IGNORE
-                //         --
-                //         #TileActiveOutline
-                //         Node {
-                //             position_type: PositionType::Absolute,
-                //             width: percent(10.0),
-                //             height: percent(10.0),
-                //         }
-                //         Outline {
-                //             width: px(2),
-                //             color: Color::srgb_u8(255, 0, 0),
-                //         }
-                //         Pickable::IGNORE
-                //     ]
-                // ]
             ]
-            --
         ]
     });
 
@@ -1565,8 +1457,7 @@ fn update_current_tile_view(
     }
 }
 
-fn toolbar(preview_image: Handle<Image>) -> impl Scene {
-    let ratio = Some(1.0);
+fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
     bsn! {
         Node {
             position_type: PositionType::Absolute,
@@ -1614,10 +1505,10 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
                 --
                 Node {
                     width: percent(100.0),
-                    aspect_ratio: ratio,
+                    aspect_ratio: Option::Some(1.0),
                 }
-                ImageNode {
-                    image: preview_image
+                ViewportNode {
+                    camera: Option::Some(shape_camera_entity)
                 }
                 --
                 @FeathersSlider
@@ -1641,7 +1532,7 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
             }
             Node {
                 padding: UiRect::all(px(4.0)),
-                aspect_ratio: ratio,
+                aspect_ratio: Option::Some(1.0),
             }
             ToolButton(ToolSelection::Place)
             on(activate_tool_button)
@@ -1659,7 +1550,7 @@ fn toolbar(preview_image: Handle<Image>) -> impl Scene {
             }
             Node {
                 padding: UiRect::all(px(4.0)),
-                aspect_ratio: ratio,
+                aspect_ratio: Option::Some(1.0),
             }
             ToolButton(ToolSelection::TilePaint)
             on(activate_tool_button)
@@ -1726,14 +1617,12 @@ pub fn intersect_plane_full(
 
 fn mouse_move_system(
     camera: Single<(&mut Transform, &Camera, &GlobalTransform), With<ToolState>>,
-    window: Single<&Window>,
     key_input: Res<ButtonInput<KeyCode>>,
     mouse_input: Res<ButtonInput<MouseButton>>,
     accumulated_mouse_motion: Res<AccumulatedMouseMotion>,
     accumulated_mouse_scroll: Res<AccumulatedMouseScroll>,
-    mut cursor_options: Single<&mut CursorIcon>,
     time: Res<Time>,
-    _gizmos: Gizmos,
+    mut gizmos: Gizmos,
 ) {
     let (mut camera_transform, _camera, _camera_gb_transform) = camera.into_inner();
 
@@ -1851,33 +1740,6 @@ fn mouse_move_system(
     }
 }
 
-#[derive(Resource, Debug, Clone)]
-pub struct MeshData {
-    pub cube_mesh: Handle<Mesh>,
-    pub cube_material: Handle<StandardMaterial>,
-}
-
-impl FromWorld for MeshData {
-    fn from_world(world: &mut World) -> Self {
-        let cube_mesh = world
-            .resource_mut::<Assets<Mesh>>()
-            .add(Cuboid::new(1.0, 1.0, 1.0));
-        let asset_server = world.resource_mut::<AssetServer>();
-        let image = asset_server.load::<Image>("atlas.png");
-        let mut material = StandardMaterial::from(image);
-
-        material.perceptual_roughness = 1.0;
-        let cube_material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(material);
-
-        Self {
-            cube_mesh,
-            cube_material,
-        }
-    }
-}
-
 fn update_grid(
     mut active_grid: Single<(&mut Transform, &mut Visibility), With<ActiveGrid>>,
     selection_state: Single<&ToolState>,
@@ -1900,5 +1762,18 @@ fn update_grid(
                 active_grid.0.rotation = Quat::IDENTITY;
             }
         }
+    }
+}
+
+fn sync_shape_tileset(
+    shape_tilemap: Single<&Tilemap, With<ShapeTilemap>>,
+    main_tilemap: Single<&Tilemap, With<MainTilemap>>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+) {
+    let shape_tilemap_asset = or_return!(tilemaps.get(&shape_tilemap.0));
+    let main_tilemap_asset = or_return!(tilemaps.get(&main_tilemap.0));
+    if shape_tilemap_asset.tileset != main_tilemap_asset.tileset {
+        let tileset = main_tilemap_asset.tileset.clone();
+        or_return!(tilemaps.get_mut(&shape_tilemap.0)).tileset = tileset;
     }
 }

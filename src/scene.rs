@@ -1,20 +1,20 @@
 use std::{
-    collections::VecDeque, fs::File, io::{self, BufWriter, ErrorKind}, path::{Path, PathBuf}, sync::{Arc, Mutex},
+    collections::VecDeque, fs::File, io::{self, BufWriter, ErrorKind}, path::{Path, PathBuf},
 };
 
 use bevy::{
-    app::{Plugin, PostStartup, PostUpdate, Update}, asset::{Asset, AssetApp, AssetEvent, AssetEventSystems, AssetLoadError, AssetLoader, AssetMut, AssetServer, Assets, Handle, io::AssetReaderError, uuid_handle}, camera::visibility::Visibility, color::Color, ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld}, feathers::controls::ButtonVariant, image::{Image, TRANSPARENT_IMAGE_HANDLE}, input::{ButtonInput, keyboard::KeyCode}, log::info, math::{Isometry3d, Quat}, pbr::{MeshMaterial3d, StandardMaterial}, reflect::{Reflect, TypePath}, scene::{EntityCommandsSceneExt, Scene, SceneComponent, bsn, on}, tasks::AsyncComputeTaskPool, transform::components::Transform, ui::widget::{ImageNode, Text}, utils::default,
+    app::{Plugin, PostStartup, PostUpdate, Update}, asset::{Asset, AssetApp, AssetEventSystems, AssetLoadError, AssetLoader, AssetMut, AssetServer, Assets, Handle, io::AssetReaderError, uuid_handle}, camera::visibility::Visibility, color::Color, ecs::prelude::*, image::Image, input::{ButtonInput, keyboard::KeyCode}, log::info, math::{Isometry3d, Quat}, pbr::StandardMaterial, reflect::{Reflect, TypePath}, scene::{Scene, SceneComponent, bsn, on}, transform::components::Transform, ui::widget::Text, utils::default,
 };
 use relative_path::{RelativePath, RelativePathBuf};
 use ron::{extensions::Extensions, ser::PrettyConfig};
 use serde::{Deserialize, Serialize};
 // use snafu::{ResultExt, Whatever, whatever};
-use tiny_bail::{or_return, or_return_quiet};
+use tiny_bail::or_return;
 
-use crate::{AtlasView, CurrentFileLabel, MainTilemap, TileSelections, ToolButton, ToolState, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
+use crate::{CurrentFileLabel, MainTilemap, TileSelections, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
 use crate::{
     TilemapCamera,
-    tilemap::{self, Tilemap, SerializableTilemapData},
+    tilemap::{Tilemap, SerializableTilemapData},
 };
 
 pub struct ScenePlugin;
@@ -237,7 +237,6 @@ impl ScenePlugin {
         history: Res<History>,
         tile_selections: Res<TileSelections>,
         mut text: Single<&mut Text, With<CurrentFileLabel>>,
-        mut tilemap: Single<&mut Tilemap, With<MainTilemap>>
     ) -> Result<(), BevyError> {
         let FileSaved(_, path) = &*e;
 
@@ -260,7 +259,6 @@ impl ScenePlugin {
             let scene_asset = scenes.remove(&scene.0).context("extract old scene value")?;
 
             scene.0 = asset_server.add_with_path(path.clone(), scene_asset);
-            // tilemap.0 = scene.0.clone();
         }
 
         Ok(())
@@ -381,7 +379,6 @@ impl EditorSaveData {
 }
 
 #[derive(Clone, Debug, SceneComponent, FromTemplate, Reflect)]
-#[component(on_insert)]
 pub struct EditorScene(pub Handle<SceneAsset>);
 
 impl EditorScene {
@@ -406,25 +403,6 @@ impl EditorScene {
                 on(on_release_finalize)
             ]
         }
-    }
-
-    fn on_insert(mut world: DeferredWorld, _context: HookContext) {
-        // world.commands().run_system_cached(|
-        //     scene: Single<&EditorScene>,
-        //     mut editor_tilemap: Single<&mut Tilemap, With<MainTilemap>>,
-        //     mut camera: Single<&mut Transform, With<TilemapCamera>>,
-        //     mut history: ResMut<History>,
-        //     scenes: Res<Assets<SceneAsset>>,
-        //     | {
-        //     let scene = or_return_quiet!(scenes.get(&scene.0));
-
-        //     Self::regenerate_scene(
-        //         scene,
-        //         &mut editor_tilemap,
-        //         &mut camera,
-        //         &mut history,
-        //     )
-        // });
     }
 
     fn update_load_state(
@@ -513,8 +491,6 @@ impl EditorScene {
             camera_transform: &mut Transform,
             history: &mut History,
             tile_selections: &mut TileSelections,
-            tool_state: &mut ToolState,
-            tool_variants: &mut Query<(&mut ButtonVariant, &ToolButton)>,
         ) {
             let SceneAsset { camera, history: scene_history, selections, tilemap } = scene;
             editor_tilemap.0 = tilemap.clone();
@@ -532,8 +508,6 @@ impl EditorScene {
                 mut history: ResMut<History>,
                 mut tile_selections: ResMut<TileSelections>,
                 scenes: Res<Assets<SceneAsset>>,
-                mut tool_state: Single<&mut ToolState>,
-                mut tool_variants: Query<(&mut ButtonVariant, &ToolButton)>
                 | {
 
                 info!("regenerating scene...");
@@ -546,8 +520,6 @@ impl EditorScene {
                     &mut camera,
                     &mut history,
                     &mut tile_selections,
-                    &mut tool_state,
-                    &mut tool_variants,
                 )
             })
             .unwrap();

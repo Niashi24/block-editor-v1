@@ -1,3 +1,4 @@
+use core::f32;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -18,7 +19,7 @@ use bevy::{
         schedule::IntoScheduleConfigs,
         system::{Commands, Query, Res, ResMut},
         template::FromTemplate,
-    }, image::Image, log::{info, warn}, math::{Dir3, IVec3, Quat, UVec2, Vec2, Vec3}, mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology}, pbr::{MeshMaterial3d, StandardMaterial}, platform::{
+    }, image::Image, log::{info, warn}, material::AlphaMode, math::{Dir3, IVec3, Isometry3d, Quat, UVec2, Vec2, Vec3, Vec3A}, mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology}, pbr::{MeshMaterial3d, StandardMaterial}, platform::{
         collections::{HashMap, HashSet},
         hash::FixedHasher,
     }, reflect::{Reflect, TypePath}, render::RenderSystems, shape::{Plane3d, Ray3d}, transform::components::Transform,
@@ -237,7 +238,8 @@ impl Tilemap {
                 mesh_3d.0 = meshes.add(mesh);
             }
 
-            let material = StandardMaterial::from(tileset.image.clone());
+            let mut material = StandardMaterial::from(tileset.image.clone());
+            material.alpha_mode = AlphaMode::Mask(0.5);
 
             if let Some(mut material_asset) = materials.get_mut(&mesh_material.0) {
                 *material_asset = material;
@@ -806,9 +808,14 @@ impl TilemapAsset {
                                 half_size: Vec2::splat(0.5),
                             };
 
+                            let isometry = Isometry3d {
+                                translation: translation.to_vec3a(),
+                                rotation: dir.as_rotation(),
+                            };
+
                             let uv = tileset.uv(image, face_data[i]);
 
-                            let plane_mesh = construct_plane_mesh(translation, dir.as_dir3(), uv);
+                            let plane_mesh = construct_plane_mesh(isometry, uv);
 
                             // let mut plane_mesh = plane.mesh().build();
                             // plane_mesh = plane_mesh.translated_by(translation);
@@ -835,23 +842,23 @@ impl TilemapAsset {
     }
 }
 
-fn construct_plane_mesh(translation: Vec3, normal: Dir3, uv: [[f32; 2]; 2]) -> Mesh {
+fn construct_plane_mesh(isometry: Isometry3d, uv: [[f32; 2]; 2]) -> Mesh {
     let mut positions: Vec<Vec3> = Vec::with_capacity(4);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(4);
     // let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(4);
 
-    let rotation = Quat::from_rotation_arc(Vec3::Y, *normal);
+    // let rotation = Quat::default();
+    // let rotation = Transform::default().looking_to(normal, Dir3::NEG_Y).rotation;
+    let normal = isometry.forward();
 
     for z in 0..2 {
         for x in 0..2 {
             let tx = x as f32;
             let tz = z as f32;
-            let pos = rotation * Vec3::new(-0.5 + tx, 0.0, -0.5 + tz) + translation;
+            let pos = isometry.transform_point(Vec3A::new(0.5 - tx, 0.5 - tz, 0.0)).to_vec3();
+            // let pos = rotation * Vec3::new(-0.5 + tx, 0.0, -0.5 + tz) + translation;
             positions.push(pos);
             normals.push(normal.to_array());
-            // let uv_x = FloatExt::lerp(tx, uv[0][0], uv[1][0]);
-            // let uv_z = FloatExt::lerp(tz, uv[0][1], uv[1][1]);
-            // uvs.push([uv_x, uv_z]);
         }
     }
 
@@ -912,6 +919,18 @@ impl Dir {
             Dir::NegX => IVec3::NEG_X,
             Dir::Y => IVec3::Y,
             Dir::NegY => IVec3::NEG_Y,
+        }
+    }
+
+    pub fn as_rotation(&self) -> Quat {
+        // use f32::consts::FRAC_1_SQRT_2 as F_1_S_2;
+        match self {
+            Dir::Z => Isometry3d::default().looking_to(Dir3::Z, Dir3::Y).rotation,
+            Dir::NegZ => Isometry3d::default().looking_to(Dir3::NEG_Z, Dir3::Y).rotation,
+            Dir::X => Isometry3d::default().looking_to(Dir3::X, Dir3::Y).rotation,
+            Dir::NegX => Isometry3d::default().looking_to(Dir3::NEG_X, Dir3::Y).rotation,
+            Dir::Y => Isometry3d::default().looking_to(Dir3::Y, Dir3::NEG_Z).rotation,
+            Dir::NegY => Isometry3d::default().looking_to(Dir3::NEG_Y, Dir3::Z).rotation,
         }
     }
 
