@@ -11,7 +11,7 @@ mod tilemap;
 use std::{assert_matches, sync::Arc};
 
 use bevy::{
-    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, visibility::RenderLayers}, color::palettes::{css::{BLUE, GREEN, RED}, tailwind::{GRAY_400, GRAY_500, GRAY_700, GREEN_500, RED_800}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::{EntityTemplate, TemplateContext}, feathers::{
+    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, ScalingMode, visibility::RenderLayers}, color::palettes::{css::{BLUE, GREEN, RED}, tailwind::{GRAY_400, GRAY_500, GRAY_700, GREEN_500, RED_800}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::{EntityTemplate, TemplateContext}, feathers::{
         FeathersPlugins,
         controls::{ButtonVariant, FeathersButton, FeathersSlider},
         dark_theme::create_dark_theme,
@@ -62,6 +62,7 @@ fn main() {
                 draw_selection_gizmos,
                 update_file_label,
                 update_current_tile_view,
+                update_shape_tilemap,
                 sync_shape_tileset,
                 TileSelections::on_tile_selection_changed,
             )
@@ -78,11 +79,22 @@ fn main() {
                 ..default()
             },
         )
+        .insert_gizmo_config(
+            ShapeGizmosGroup,
+            GizmoConfig {
+                render_layers: SHAPE_RENDER_LAYER,
+                ..default()
+            },
+        )
         .run();
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct SelectionGizmosGroup;
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct ShapeGizmosGroup;
+
 
 fn observe_draw_hit_gizmos(event: On<PointerMove>, mut gizmos: Query<&mut ToolGizmos>) {
     let PointerMove {
@@ -942,7 +954,7 @@ fn setup_system(
     mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
     // UI Camera
-    commands.spawn(Camera3d::default());
+    commands.spawn((Camera3d::default(), Camera { order: 1, ..default() }));
 
     commands
         .spawn((
@@ -1007,13 +1019,19 @@ fn setup_system(
             Camera {
                 order: -1,
             }
+            Projection::from(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical {
+                    viewport_height: 2.5,
+                },
+                ..OrthographicProjection::default_3d()
+            })
             SHAPE_RENDER_LAYER
             ShapeCamera
             Transform::from_translation(Vec3::new(0.0, 2.5, 2.5) + tilemap_coord_to_center(IVec3::ZERO))
                 .with_rotation(Quat::from_rotation_x(-45.0f32.to_radians()))
-            AmbientLight {
-                brightness: 1500.0
-            }
+            // AmbientLight {
+            //     brightness: 1500.0
+            // }
         }
     }
 
@@ -1037,11 +1055,13 @@ fn setup_system(
                 })
                 TilemapCollision
                 SHAPE_RENDER_LAYER
-                on(|e: On<PointerPress>, mut tile_selections: ResMut<TileSelections>| {
+                on(|e: On<PointerPress>, mut tile_selections: ResMut<TileSelections>, shape_tilemap: Single<&Tilemap, With<ShapeTilemap>>, mut tilemaps: ResMut<Assets<TilemapAsset>>| {
                     let hit_data = e.hit.extra_as::<TileHitData>().unwrap();
+                    let mut tilemap = tilemaps.get_mut(&shape_tilemap.0).unwrap();
                     match hit_data.face {
                         TileFace::Cube(face) => {
                             tile_selections.cube[face as usize] = tile_selections.tile;
+                            tilemap.set_tile(hit_data.tile, face as u8, tile_selections.tile);
                         },
                         TileFace::InfinitePlane(_) => {
                             unreachable!();
@@ -1071,6 +1091,21 @@ fn setup_system(
             0.0,
         )),
         VIEWPORT_RENDER_LAYER,
+    ));
+
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 5000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            -30.0f32.to_radians(),
+            -45.0f32.to_radians(),
+            0.0,
+        )),
+        SHAPE_RENDER_LAYER,
     ));
 
     commands.entity(*window).insert(CursorIcon::default());
@@ -1479,6 +1514,22 @@ fn update_current_tile_view(
     }
 }
 
+fn update_shape_tilemap(
+    tile_selections: Res<TileSelections>,
+    shape_tilemap: Single<&Tilemap, With<ShapeTilemap>>,
+    mut tilemaps: ResMut<Assets<TilemapAsset>>,
+) {
+    if tile_selections.is_changed() {
+        let mut tilemap = tilemaps.get_mut(&shape_tilemap.0).unwrap();
+
+        match tile_selections.shape_selection {
+            ShapeSelection::Cube => {
+                tilemap.insert(IVec3::ZERO, TileData { tile_type: TileType::Cube(tile_selections.cube) });
+            },
+        }
+    }
+}
+
 fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
     bsn! {
         Node {
@@ -1545,10 +1596,13 @@ fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
                 on(|
                     value: On<ValueChange<f32>>,
                     mut commands: Commands,
-                    mut shape_tilemap: Single<&mut Transform, With<ShapeTilemapPivot>>
+                    mut shape_tilemap_camera: Single<&mut Transform, With<ShapeCamera>>,
+                    // mut shape_tilemap: Single<&mut Transform, With<ShapeTilemapPivot>>
                     | {
                     let value_round = (value.value / 15.0).round() * 15.0;
-                    shape_tilemap.rotation = Quat::from_rotation_y(value_round.to_radians());
+                    let translation = Dir2::from_angle((value_round + 90.0).to_radians()).extend(1.0).xzy() * 3.0;
+                    **shape_tilemap_camera = Transform::from_translation(translation + Vec3::splat(0.5))
+                        .looking_at(Vec3::splat(0.5), Vec3::Y);
                     commands.entity(value.source)
                         .insert(SliderValue(value_round));
                 })
@@ -1818,16 +1872,19 @@ fn shape_tilemap_hits(
     shape_tilemap: Single<(Entity, &TilemapCollision), With<ShapeTilemap>>,
     shape_camera: Single<(Entity, &Camera), With<ShapeCamera>>,
     mut output_messages: MessageWriter<PointerHits>,
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<ShapeGizmosGroup>,
+    tile_selections: Res<TileSelections>,
 ) {
+    if tile_selections.tool != ToolSelection::TilePaint {
+        return;
+    }
+
     let (tilemap_entity, tilemap_collision) = shape_tilemap.into_inner();
     let (camera_entity, camera) = shape_camera.into_inner();
     for (&ray_id, &ray) in ray_map.iter() {
-        dbg!(ray_id.camera);
         if ray_id.camera != camera_entity {
-            return;
+            continue;
         }
-        println!("3");
 
         let hit = tilemap_collision.ray_intersection(ray)
             .map(|hit| {
