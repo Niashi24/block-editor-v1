@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 // use snafu::{ResultExt, Whatever, whatever};
 use tiny_bail::or_return;
 
-use crate::{CurrentFileLabel, MainTilemap, TileSelections, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}};
+use crate::{CurrentFileLabel, MainTilemap, TileSelections, VIEWPORT_RENDER_LAYER, file::{FileDialogSettings, FileLoaded, FileSaved, LoadFile, SaveFile}, observe_draw_hit_gizmos, on_drag_tilemap, on_press_grid_tilemap, on_release_finalize, tilemap::{TilemapAsset, TilemapCollision, TilesetAsset}, undo::{TilemapRedo, TilemapUndo}};
 use crate::{
     TilemapCamera,
     tilemap::{Tilemap, SerializableTilemapData},
@@ -720,18 +720,6 @@ impl History {
             };
         }
     }
-}
-
-#[typetag::serde]
-pub trait TilemapRedo: core::fmt::Debug + Send + Sync + 'static {
-    fn redo(self: Box<Self>, tilemap: AssetMut<'_, TilemapAsset>, tilemap_world: EntityWorldMut) -> Box<dyn TilemapUndo>;
-    fn clone_dyn(&self) -> Box<dyn TilemapRedo>;
-}
-
-#[typetag::serde]
-pub trait TilemapUndo: core::fmt::Debug + Send + Sync + 'static {
-    fn undo(self: Box<Self>, tilemap: AssetMut<'_, TilemapAsset>, tilemap_world: EntityWorldMut) -> Box<dyn TilemapRedo>;
-    fn clone_dyn(&self) -> Box<dyn TilemapUndo>;
 }
 
 impl Default for SceneSerializable {
