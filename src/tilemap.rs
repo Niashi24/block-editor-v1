@@ -1,15 +1,14 @@
 use core::f32;
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::BufWriter,
     path::Path,
 };
 
 use bevy::{
     app::{Plugin, PostUpdate}, asset::{
-        Asset, AssetApp, AssetEvent, AssetEventSystems, AssetId, AssetLoader, AssetServer, Assets,
-        AsyncWriteExt, DependencyLoadState, Handle, RenderAssetUsages, saver::AssetSaver,
+        Asset, AssetApp, AssetEvent, AssetEventSystems, AssetId, AssetLoader, Assets,
+        AsyncWriteExt, Handle, RenderAssetUsages, saver::AssetSaver,
     }, ecs::{
         change_detection::DetectChangesMut,
         component::Component,
@@ -17,20 +16,14 @@ use bevy::{
         message::MessageReader,
         query::Changed,
         schedule::IntoScheduleConfigs,
-        system::{Commands, Query, Res, ResMut},
+        system::{Query, Res, ResMut},
         template::FromTemplate,
-    }, image::Image, log::{info, warn}, material::AlphaMode, math::{Dir3, IVec3, Isometry3d, Quat, UVec2, Vec2, Vec3, Vec3A}, mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology}, pbr::{MeshMaterial3d, StandardMaterial}, platform::{
+    }, image::Image, log::info, material::AlphaMode, math::{Dir3, IVec3, Isometry3d, Quat, UVec2, Vec2, Vec3, Vec3A}, mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology}, pbr::{MeshMaterial3d, StandardMaterial}, platform::{
         collections::{HashMap, HashSet},
         hash::FixedHasher,
     }, reflect::{Reflect, TypePath}, render::RenderSystems, shape::{Plane3d, Ray3d}, transform::components::Transform,
 };
 
-use gltf_json::{
-    self as gltf,
-    material::{AlphaCutoff, EmissiveFactor, PbrMetallicRoughness},
-    texture::Info,
-    validation::{Checked, USize64},
-};
 use parry3d::{
     math::{Pose3, Vec3 as Vec3P, Vector},
     partitioning::Bvh,
@@ -489,9 +482,14 @@ impl TilemapAsset {
         self.tiles.insert(pos, tile)
     }
 
-    // pub fn get(&self, pos: IVec3) -> Option<&TileData> {
-    //     self.tiles.get(&pos)
-    // }
+    pub fn get(&self, pos: IVec3) -> Option<&TileData> {
+        self.tiles.get(&pos)
+    }
+
+    pub fn get_tile(&self, pos: IVec3, face: TileFace) -> Option<u32> {
+        let tile = self.get(pos)?;
+        tile.get_tile(face)
+    }
 
     pub fn remove_at(&mut self, pos: IVec3) -> Option<TileData> {
         self.tiles.remove(&pos)
@@ -955,6 +953,13 @@ impl TileData {
     pub fn covers_dir(&self, _dir: &Dir) -> bool {
         match self.tile_type {
             TileType::Cube(_) => true,
+        }
+    }
+
+    fn get_tile(&self, face: TileFace) -> Option<u32> {
+        match (self.tile_type, face) {
+            (TileType::Cube(tiles), TileFace::Cube(dir)) => Some(tiles[dir as usize]),
+            (TileType::Cube(_), TileFace::InfinitePlane(_)) => None,
         }
     }
 }

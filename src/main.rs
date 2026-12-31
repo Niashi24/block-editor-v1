@@ -167,7 +167,7 @@ fn draw_selection_gizmos(
                 Color::WHITE,
             );
         }
-        ToolState::TilePaint(_) => {
+        ToolState::TilePaint(_) | ToolState::PickTile => {
             let (plane, position) = face.to_primitive(tile);
             let isometry = Transform::from_translation(position).looking_to(plane.normal, Dir3::Y);
             gizmos.rect(isometry.to_isometry(), plane.half_size * 2.0, Color::WHITE);
@@ -271,7 +271,7 @@ fn update_hits(
         let (camera, selection_state) = or_continue_quiet!(camera.get(ray_id.camera));
 
         let pick = match &*selection_state {
-            ToolState::TilePaint(_) | ToolState::Place(PlaceState::None) => {
+            ToolState::TilePaint(_) | ToolState::PickTile | ToolState::Place(PlaceState::None) => {
                 if let Some(hit) = tilemap.ray_intersection(ray) {
                     Some((
                         tilemap_entity,
@@ -442,6 +442,9 @@ impl TileSelections {
             ToolSelection::TilePaint => {
                 *tool_state = ToolState::TilePaint(TilePaintState::None);
             }
+            ToolSelection::PickTile => {
+                *tool_state = ToolState::PickTile;
+            }
         }
 
     }
@@ -522,7 +525,10 @@ pub enum ShapeSelection {
 pub enum ToolSelection {
     #[default]
     Place,
+    // Volume,
     TilePaint,
+    PickTile,
+    // PickShape,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -543,6 +549,7 @@ pub enum PlaceState {
 pub enum ToolState {
     Place(PlaceState),
     TilePaint(TilePaintState),
+    PickTile,
 }
 
 impl Default for ToolState {
@@ -581,6 +588,7 @@ impl ToolState {
                     }
                 }
             }
+            ToolState::PickTile => {},
         }
     }
 }
@@ -616,6 +624,7 @@ fn on_drag_active_grid(
 
     match &mut *selection_state {
         ToolState::TilePaint(_) => {}
+        ToolState::PickTile => {},
         ToolState::Place(PlaceState::None) => {}
         ToolState::Place(PlaceState::Adding {
             active_plane: _,
@@ -659,7 +668,7 @@ fn on_drag_tilemap(
     mouse_input: Res<ButtonInput<MouseButton>>,
     tilemap: Single<&Tilemap, With<MainTilemap>>,
     mut tool_state: Query<&mut ToolState>,
-    tile_selections: Res<TileSelections>,
+    mut tile_selections: ResMut<TileSelections>,
     mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
     if !mouse_input.pressed(MouseButton::Left) {
@@ -681,6 +690,12 @@ fn on_drag_tilemap(
 
     match &mut *tool_state {
         ToolState::Place(_) | ToolState::TilePaint(TilePaintState::None) => {}
+        ToolState::PickTile => {
+            let tile = tilemap.get_tile(tile_hit.tile, tile_hit.face).unwrap();
+            if tile_selections.tile != tile {
+                tile_selections.tile = tile;
+            }
+        }
         ToolState::TilePaint(TilePaintState::Painting(painting)) => {
             let face_id = or_return!(tile_hit.face.tile_id());
             if let Entry::Vacant(entry) = painting.inserted.entry((tile_hit.tile, face_id)) {
@@ -698,7 +713,7 @@ fn on_press_grid_tilemap(
     e: On<PointerPress>,
     tilemap: Single<(Entity, &Tilemap), With<MainTilemap>>,
     mut tool_state: Query<&mut ToolState>,
-    tile_selections: Res<TileSelections>,
+    mut tile_selections: ResMut<TileSelections>,
     mut tilemaps: ResMut<Assets<TilemapAsset>>,
 ) {
     let PointerPress {
@@ -786,6 +801,12 @@ fn on_press_grid_tilemap(
                 PointerButton::Middle => {}
             }
         }
+        ToolState::PickTile => {
+            let tile = tilemap.get_tile(tile_hit.tile, tile_hit.face);
+            if let Some(tile) = tile && tile_selections.tile != tile {
+                tile_selections.tile = tile;
+            }
+        },
     }
 }
 
@@ -1173,7 +1194,7 @@ fn update_grid(
     selection_state: Single<&ToolState>,
 ) {
     let active_plane = match &*selection_state {
-        ToolState::TilePaint(_) | ToolState::Place(PlaceState::None) => None,
+        ToolState::TilePaint(_) | ToolState::Place(PlaceState::None) | ToolState::PickTile => None,
         ToolState::Place(PlaceState::Adding { active_plane, .. }) => Some(*active_plane),
         ToolState::Place(PlaceState::Removing { active_plane, .. }) => Some(*active_plane),
     };

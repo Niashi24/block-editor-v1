@@ -1,23 +1,17 @@
 
-use std::{assert_matches, sync::Arc};
-
 use bevy::{
-    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, ScalingMode, visibility::RenderLayers}, color::palettes::{css::{BLUE, GREEN, RED}, tailwind::{GRAY_400, GRAY_500, GRAY_700, GREEN_500, RED_800}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::{schedule::{LogLevel, ScheduleBuildSettings}, template::{EntityTemplate, TemplateContext}}, feathers::{
-        FeathersPlugins,
+    camera::{ImageRenderTarget, RenderTarget, ScalingMode}, color::palettes::tailwind::{GRAY_500, GRAY_700, RED_800}, ecs::template::{EntityTemplate, TemplateContext}, feathers::{
         controls::{ButtonVariant, FeathersButton, FeathersSlider},
-        dark_theme::create_dark_theme,
         display::caption,
-        theme::UiTheme,
-    }, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::{PickingSystems, backend::{
-        HitData, HitDataExtra, PointerHits,
-        ray::{RayId, RayMap},
-    }}, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, render::render_resource::TextureFormat, ui::debug::print_ui_layout_tree, ui_widgets::{Activate, SliderValue, ValueChange}, window::CursorIcon,
+    }, image::TRANSPARENT_IMAGE_HANDLE, picking::{PickingSystems, backend::{
+        HitData, PointerHits,
+        ray::RayMap,
+    }}, prelude::*, render::render_resource::TextureFormat, ui_widgets::{Activate, SliderValue, ValueChange},
 };
-use serde::{Deserialize, Serialize};
-use tiny_bail::{or_continue_quiet, or_return, or_return_quiet};
+use tiny_bail::or_return;
 
 use crate::{
-    MainTilemap, SHAPE_RENDER_LAYER, ShapeGizmosGroup, ShapeSelection, TileFace::{self, InfinitePlane}, TileHitData, TileSelections, TilemapCamera, ToolSelection, file::{FileDialogPlugin, FileLoaded, FileSaved, LoadFile, SaveFile}, scene::{EditorScene, History, NewScene, SceneAsset, SceneLoadState, ScenePlugin}, tilemap::{Dir, TileData, TileType, Tilemap, TilemapAsset, TilemapCollision, TilemapPlugin, TilesetAsset, tilemap_coord_to_center}, undo::{AddingDiff, RemovingDiff},
+    MainTilemap, SHAPE_RENDER_LAYER, ShapeGizmosGroup, ShapeSelection, TileFace::{self, InfinitePlane}, TileHitData, TileSelections, TilemapCamera, ToolSelection, file::{FileLoaded, FileSaved, LoadFile, SaveFile}, scene::{EditorScene, History, SceneAsset, SceneLoadState, ScenePlugin}, tilemap::{TileData, TileType, Tilemap, TilemapAsset, TilemapCollision, TilesetAsset, tilemap_coord_to_center},
 };
 
 pub struct ToolbarPlugin;
@@ -431,6 +425,7 @@ pub fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
         ToolButtons {
             place: #PlaceButton,
             tile_paint: #TilePaintButton,
+            pick_tile: #PickTileButton,
         }
         Children [
             // Tile Preview
@@ -532,6 +527,24 @@ pub fn toolbar(shape_camera_entity: EntityTemplate) -> impl Scene {
             }
             ToolButton(ToolSelection::TilePaint)
             on(activate_tool_button)
+            --
+            #PickTileButton
+            @FeathersButton {
+                @caption: bsn! {
+                    Node {
+                        height: percent(100.0),
+                    }
+                    ImageNode {
+                        image: "icons/eye-dropper.png"
+                    }
+                }
+            }
+            Node {
+                padding: UiRect::all(px(4.0)),
+                aspect_ratio: Option::Some(1.0),
+            }
+            ToolButton(ToolSelection::PickTile)
+            on(activate_tool_button)
         ]
     }
 }
@@ -552,28 +565,31 @@ pub struct ToolButton(pub ToolSelection);
 pub struct ToolButtons {
     pub place: Entity,
     pub tile_paint: Entity,
+    pub pick_tile: Entity,
 }
 
 impl ToolButtons {
     pub fn keyboard_tool(
-        tool_buttons: Query<&ToolButtons>,
+        tool_buttons: Single<&ToolButtons>,
         input: Res<ButtonInput<KeyCode>>,
         mut commands: Commands,
     ) {
         if input.just_pressed(KeyCode::Digit1) {
-            for tools in tool_buttons.iter() {
-                commands
-                    .entity(tools.place)
-                    .trigger(|entity| Activate { entity });
-            }
+            commands
+                .entity(tool_buttons.place)
+                .trigger(|entity| Activate { entity });
         }
 
         if input.just_pressed(KeyCode::Digit2) {
-            for tools in tool_buttons.iter() {
-                commands
-                    .entity(tools.tile_paint)
-                    .trigger(|entity| Activate { entity });
-            }
+            commands
+                .entity(tool_buttons.tile_paint)
+                .trigger(|entity| Activate { entity });
+        }
+
+        if input.just_pressed(KeyCode::Digit3) {
+            commands
+                .entity(tool_buttons.pick_tile)
+                .trigger(|entity| Activate { entity });
         }
     }
 }

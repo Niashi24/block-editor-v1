@@ -1,21 +1,10 @@
 use crate::tilemap::TileData;
 
-use std::{assert_matches, sync::Arc};
 
 use bevy::{
-    asset::AssetMut, camera::{ImageRenderTarget, RenderTarget, ScalingMode, visibility::RenderLayers}, color::palettes::{css::{BLUE, GREEN, RED}, tailwind::{GRAY_400, GRAY_500, GRAY_700, GREEN_500, RED_800}}, dev_tools::infinite_grid::{InfiniteGrid, InfiniteGridPlugin, InfiniteGridSettings}, ecs::template::{EntityTemplate, TemplateContext}, feathers::{
-        FeathersPlugins,
-        controls::{ButtonVariant, FeathersButton, FeathersSlider},
-        dark_theme::create_dark_theme,
-        display::caption,
-        theme::UiTheme,
-    }, image::TRANSPARENT_IMAGE_HANDLE, input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll}, math::NormedVectorSpace, picking::backend::{
-        HitData, HitDataExtra, PointerHits,
-        ray::{RayId, RayMap},
-    }, platform::collections::{HashMap, HashSet, hash_map::Entry}, prelude::*, render::render_resource::TextureFormat, ui::debug::print_ui_layout_tree, ui_widgets::{Activate, SliderValue, ValueChange}, window::CursorIcon,
+    asset::AssetMut, platform::collections::{HashMap, HashSet}, prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use tiny_bail::{or_continue_quiet, or_return, or_return_quiet};
 
 use crate::{
     tilemap::TilemapAsset,
